@@ -23,9 +23,7 @@ import weakref
 
 import requests
 from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.exceptions import (  # pylint: disable=import-error
-    InsecureRequestWarning,
-)
+from urllib3.exceptions import InsecureRequestWarning
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.json import json_dumps

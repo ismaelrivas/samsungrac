@@ -12,20 +12,28 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
-from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC
+from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_TOKEN
 from homeassistant.core import callback
 
 from . import const
 from .config_flow_discovery import ConfigFlowDiscoveryMixin
 from .config_flow_helpers import ConfigFlowHelpersMixin
 from .config_flow_schemas import ConfigFlowSchemasMixin
-from .const import CONF_DEVICE_TYPE, CONF_TOKEN, CONFIG_ENTRY_VERSION, DOMAIN
+from .const import CONF_DEVICE_TYPE, CONFIG_ENTRY_VERSION, DOMAIN
 from .options_flow import OptionsFlowHandler
 from .token_acquirer_yaml import GenericYamlTokenAcquirer
 
 # Backward compatibility aliases for unit tests
 SamsungTokenAcquirer = GenericYamlTokenAcquirer
 SamsungTokenAcquirer8888 = GenericYamlTokenAcquirer
+
+__all__ = [
+    "ClimateIpConfigFlow",
+    "GenericYamlTokenAcquirer",
+    "OptionsFlowHandler",
+    "SamsungTokenAcquirer",
+    "SamsungTokenAcquirer8888",
+]
 
 _LOGGER = logging.getLogger(__name__)
 
