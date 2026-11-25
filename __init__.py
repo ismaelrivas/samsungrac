@@ -2,19 +2,23 @@
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Final
+
+import probatio
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv, service
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import (
+    ATTR_PROPERTY_KEY,
+    ATTR_PROPERTY_VALUE,
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
     CONF_DEVICES,
@@ -24,6 +28,8 @@ from .const import (
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    SERVICE_RELOAD,
+    SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
 from .controller_yaml import YamlController
@@ -45,6 +51,11 @@ PLATFORMS: list[Platform] = [
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+SET_PROPERTY_SCHEMA: Final[dict[Any, Any]] = {
+    probatio.Required(ATTR_PROPERTY_KEY): cv.string,
+    probatio.Required(ATTR_PROPERTY_VALUE): object,
+}
+
 
 async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     """Set up the Climate IP component."""
@@ -55,7 +66,15 @@ async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
         for entry in hass.config_entries.async_entries(DOMAIN):
             await hass.config_entries.async_reload(entry.entry_id)
 
-    hass.services.async_register(DOMAIN, "reload", async_handle_reload)
+    hass.services.async_register(DOMAIN, SERVICE_RELOAD, async_handle_reload)
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_SET_PROPERTY,
+        entity_domain=Platform.CLIMATE,
+        schema=SET_PROPERTY_SCHEMA,
+        func="async_service_set_property",
+    )
     return True
 
 

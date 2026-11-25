@@ -19,6 +19,10 @@ from homeassistant.const import (
 )
 
 DOMAIN = "climate_ip"
+SERVICE_RELOAD: Final = "reload"
+SERVICE_SET_PROPERTY: Final = "set_property"
+ATTR_PROPERTY_KEY: Final = "key"
+ATTR_PROPERTY_VALUE: Final = "value"
 ISSUE_CONNECTION_FAILED = "connection_failed"
 ISSUE_AUTO_HEALING_RAW = "auto_healing_raw"
 ERR_PROPERTY_SET_FAILED = "property_set_failed"

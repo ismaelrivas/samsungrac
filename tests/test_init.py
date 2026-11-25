@@ -4,6 +4,7 @@ import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import probatio
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -32,6 +33,8 @@ from custom_components.climate_ip.const import (
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    SERVICE_RELOAD,
+    SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
 from homeassistant.config_entries import ConfigEntryState
@@ -42,7 +45,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 async def test_async_setup_and_reload_service() -> None:
-    """Test async_setup registers reload service and reloads all domain entries."""
+    """Test async_setup registers reload and set_property actions."""
     hass = MagicMock(spec=HomeAssistant)
     hass.services = MagicMock()
     hass.config_entries = MagicMock()
@@ -56,12 +59,16 @@ async def test_async_setup_and_reload_service() -> None:
         assert result is True
         assert type(result) is bool
 
-        hass.services.async_register.assert_called_once()
-        reg_args, _ = hass.services.async_register.call_args
-        assert len(reg_args) == 3
-        assert reg_args[0] == DOMAIN
-        assert reg_args[1] == "reload"
-        handler = reg_args[2]
+        assert hass.services.async_register.call_count == 2
+        calls_by_name = {
+            c.args[1]: c for c in hass.services.async_register.call_args_list
+        }
+        assert set(calls_by_name) == {SERVICE_RELOAD, SERVICE_SET_PROPERTY}
+
+        reload_call = calls_by_name[SERVICE_RELOAD]
+        assert len(reload_call.args) == 3
+        assert reload_call.args[0] == DOMAIN
+        handler = reload_call.args[2]
         assert callable(handler)
 
         # Call the reload handler with active entries
@@ -83,6 +90,30 @@ async def test_async_setup_and_reload_service() -> None:
         await handler(call_obj)
         mock_clear.assert_called_once_with()
         hass.config_entries.async_reload.assert_not_awaited()
+
+        # Verify set_property entity service registration and compiled probatio schema
+        set_prop_call = calls_by_name[SERVICE_SET_PROPERTY]
+        assert set_prop_call.args[0] == DOMAIN
+        entity_wrapper = set_prop_call.args[2]
+        assert callable(entity_wrapper)
+        assert entity_wrapper.args[2] == "async_service_set_property"
+
+        compiled_schema = set_prop_call.args[3]
+        assert isinstance(compiled_schema, probatio.Schema)
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "beep", "value": "on"}
+        ) == {"entity_id": ["climate.test"], "key": "beep", "value": "on"}
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "temp", "value": 22}
+        ) == {"entity_id": ["climate.test"], "key": "temp", "value": 22}
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "flag", "value": True}
+        ) == {"entity_id": ["climate.test"], "key": "flag", "value": True}
+
+        with pytest.raises(probatio.Invalid):
+            compiled_schema({"entity_id": "climate.test", "value": "on"})
+        with pytest.raises(probatio.Invalid):
+            compiled_schema({"entity_id": "climate.test", "key": "beep"})
 
 
 def test_get_config_value() -> None:

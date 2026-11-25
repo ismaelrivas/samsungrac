@@ -1,19 +1,23 @@
 # pylint: disable=protected-access,redefined-outer-name,unused-import,unused-variable,unnecessary-pass,import-outside-toplevel,unexpected-keyword-arg,not-context-manager,unused-argument,no-member,invalid-name,pointless-string-statement,reimported,ungrouped-imports,line-too-long,wrong-import-order,unsupported-membership-test
-"""Test native Home Assistant actions from actions.yaml."""
+"""Tests for Climate IP actions (services.yaml) and entity service registration."""
 
-# pylint: disable=import-outside-toplevel
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import yaml
+
+from custom_components.climate_ip import SET_PROPERTY_SCHEMA, async_setup
+from custom_components.climate_ip.climate import ClimateIP
+from custom_components.climate_ip.const import DOMAIN, SERVICE_SET_PROPERTY
+from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
+from homeassistant.components.climate import ClimateEntityDescription
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
 
 async def test_set_property_action(hass: HomeAssistant) -> None:
     """Test that set_property action correctly calls the entity method."""
-    from custom_components.climate_ip.climate import ClimateIP
-    from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
-    from homeassistant.components.climate import ClimateEntityDescription
-
     mock_coordinator = MagicMock(spec=SamsungClimateCoordinator)
     mock_coordinator.unique_id = "test_unique_id_001"
     mock_coordinator.log_prefix = "[ActionTest]"
@@ -52,29 +56,43 @@ async def test_set_property_action(hass: HomeAssistant) -> None:
     entity = ClimateIP(mock_coordinator, description)
     entity.hass = hass
     entity.entity_id = "climate.test_ac"
-    # Mock HA state writing to avoid "Frame helper not set up" errors in unit tests
     entity.async_write_ha_state = MagicMock()
 
-    # In a real HA environment, this would be triggered via hass.services.async_call
-    # Here we just verify the entity method exists and behaves as expected when called
     mock_coordinator.controller.operations = ["AC_FUN_POWER"]
     hass.async_create_task.side_effect = lambda coro, **kw: asyncio.create_task(coro)
     await entity.async_service_set_property("AC_FUN_POWER", "On")
     await asyncio.sleep(0)
 
-    # Verify it delegated to the coordinator
     mock_coordinator.async_set_property.assert_awaited_once_with("AC_FUN_POWER", "On")
 
-    # The first call to async_execute is usually for polling or setup,
-    # but here we are testing the actual command execution
 
+async def test_async_setup_registers_services_and_services_yaml_valid(
+    hass: HomeAssistant,
+) -> None:
+    """Verify async_setup registers set_property via platform entity service and services.yaml matches."""
+    with patch(
+        "custom_components.climate_ip.service.async_register_platform_entity_service"
+    ) as mock_register_entity_service:
+        assert await async_setup(hass, {}) is True
 
-async def test_native_service_registry(hass: HomeAssistant) -> None:
-    """Verify that no deprecated manual service registration exists."""
+    mock_register_entity_service.assert_called_once_with(
+        hass,
+        DOMAIN,
+        SERVICE_SET_PROPERTY,
+        entity_domain=Platform.CLIMATE,
+        schema=SET_PROPERTY_SCHEMA,
+        func="async_service_set_property",
+    )
 
-    # Reloading/setup should NOT call hass.services.register for 'set_property'
-    # as it should be handles by actions.yaml automatically
-    with MagicMock() as mock_register:
-        hass.services.async_register = mock_register
-        # Verify manually that we don't have code in __init__.py doing this.
-        # This is more of a architectural test.
+    integration_root = Path(__file__).resolve().parent.parent
+    assert not (integration_root / "actions.yaml").exists()
+
+    services_data = yaml.safe_load(
+        (integration_root / "services.yaml").read_text(encoding="utf-8")
+    )
+    assert isinstance(services_data, dict)
+    assert {"reload", "set_property"} <= set(services_data)
+    set_prop_def = services_data["set_property"]
+    assert set_prop_def["target"]["entity"]["domain"] == Platform.CLIMATE
+    assert set_prop_def["target"]["entity"]["integration"] == DOMAIN
+    assert {"key", "value"} <= set(set_prop_def["fields"])
