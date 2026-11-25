@@ -12,11 +12,12 @@ import sys
 import zipfile
 
 # File extensions strictly required for runtime execution
-ALLOWED_EXTENSIONS = {".py", ".json", ".yaml", ".pem"}
+ALLOWED_EXTENSIONS = {".py", ".json", ".yaml", ".pem", ".png"}
 
 # Directories excluded from release distribution
 EXCLUDED_DIRS = {
     "archive",
+    "copias",
     "tests",
     "scripts",
     "tools",
@@ -41,6 +42,7 @@ EXCLUDED_FILES = {
     ".gitignore",
     ".cbmignore",
     ".hacsignore",
+    "demo_states.py",
 }
 
 # Critical files that MUST exist for a valid release
