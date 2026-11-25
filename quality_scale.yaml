@@ -32,7 +32,11 @@ rules:
   integration-owner: done
   log-when-unavailable: done
   parallel-updates: done
-  reauthentication-flow: done
+  reauthentication-flow:
+    status: done
+    comment: >
+      Implements async_step_reauth and async_step_reauth_confirm with
+      _abort_if_unique_id_mismatch() verification and async_update_reload_and_abort().
   test-coverage:
     status: done
     comment: >
@@ -73,7 +77,11 @@ rules:
   entity-translations: done
   exception-translations: done
   icon-translations: done
-  reconfiguration-flow: done
+  reconfiguration-flow:
+    status: done
+    comment: >
+      Implements async_step_reconfigure and async_step_reconfigure_confirm with
+      _abort_if_unique_id_mismatch() verification and async_update_reload_and_abort().
   repair-issues: done
   stale-devices:
     status: done
