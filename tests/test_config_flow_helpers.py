@@ -1043,6 +1043,63 @@ async def test_cf_helpers_process_samsung_device_step_validation_and_errors(hass
         mock_val_cert.assert_called_once_with("missing.pem")
         mock_schema.assert_called_once_with(mac_required=False)
 
+    # 9. Early reauth unique_id mismatch aborts on Samsung 2878 / 8888 before pairing
+    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
+    for step_id, is_8888, dev_type in (
+        ("samsung_2878", False, DEVICE_TYPE_SAMSUNG_2878),
+        ("samsung_8888", True, DEVICE_TYPE_SAMSUNG_8888),
+    ):
+        entry = MockConfigEntry(domain=DOMAIN, unique_id="11:22:33:44:55:66", data={})
+        hass_mock.config_entries.async_get_known_entry.return_value = entry
+
+        flow = _new_flow(hass_mock)
+        flow.context = {"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
+        flow.reauth_entry = entry
+        flow.flow_data = {CONF_DEVICE_TYPE: dev_type}
+
+        with (
+            patch.object(
+                flow, "async_step_initiate_pairing", new_callable=AsyncMock
+            ) as mock_pair,
+            pytest.raises(AbortFlow) as exc_info,
+        ):
+            await flow._async_process_samsung_device_step(
+                step_id=step_id,
+                is_8888=is_8888,
+                user_input={CONF_IP_ADDRESS: "1.2.3.4", CONF_MAC: "AA:BB:CC:DD:EE:FF"},
+            )
+
+        assert exc_info.value.reason == "unique_id_mismatch"
+        mock_pair.assert_not_called()
+
+    # 10. MIM-H03 does not compare MAC against coordinator UUID unique_id before discovery
+    mim_entry = MockConfigEntry(domain=DOMAIN, unique_id="coord-uuid-999", data={})
+    hass_mock.config_entries.async_get_known_entry.return_value = mim_entry
+
+    mim_flow = _new_flow(hass_mock)
+    mim_flow.context = {"source": SOURCE_REAUTH, "entry_id": mim_entry.entry_id}
+    mim_flow.reauth_entry = mim_entry
+    mim_flow.flow_data = {CONF_DEVICE_TYPE: DEVICE_TYPE_MIM_H03}
+
+    with patch.object(
+        mim_flow,
+        "async_step_test_connection",
+        new_callable=AsyncMock,
+        return_value={"type": FlowResultType.SHOW_PROGRESS_DONE},
+    ) as mock_test_conn:
+        res = await mim_flow._async_process_samsung_device_step(
+            step_id="mim_h03",
+            is_8888=True,
+            user_input={
+                CONF_IP_ADDRESS: "1.2.3.4",
+                CONF_MAC: "AA:BB:CC:DD:EE:FF",
+                CONF_TOKEN: "valid_tok",
+            },
+        )
+
+    assert res["type"] == FlowResultType.SHOW_PROGRESS_DONE
+    mock_test_conn.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_cf_helpers_process_samsung_device_step_pairing_init(hass_mock):
@@ -1238,6 +1295,14 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
         )
         assert res["type"] == FlowResultType.CREATE_ENTRY
         assert res["title"] == "IntesisBox (192.168.1.80)"
+        assert res["data"] is not None
+        assert res["data"][CONF_IP_ADDRESS] == "192.168.1.80"
+        assert res["data"][CONF_DEVICE_TYPE] == DEVICE_TYPE_INTESISBOX
+        assert (
+            res["data"][CONF_CONFIG_FILE]
+            == DEVICE_TYPE_TO_CONFIG_FILE[DEVICE_TYPE_INTESISBOX]
+        )
+        assert res["data"][CONF_NAME] == "IntesisBox (192.168.1.80)"
         assert flow.flow_data[CONF_DEVICE_TYPE] == DEVICE_TYPE_INTESISBOX
         assert (
             flow.flow_data[CONF_CONFIG_FILE]
@@ -1301,6 +1366,140 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
         )
         assert flow.flow_data[CONF_TOKEN] == "intesisbox"
         assert flow.flow_data[CONF_POLL_INTERVAL] == ""
+
+    # 7. Reauth success via flow_data[CONF_MAC] with mac_val=None
+    reauth_entry = MockConfigEntry(domain=DOMAIN, unique_id="001122334455", data={})
+    hass_mock.config_entries.async_get_known_entry.return_value = reauth_entry
+    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_REAUTH, "entry_id": reauth_entry.entry_id}
+    flow.reauth_entry = reauth_entry
+
+    async def _resolve_sets_mac(ip_address: str, mac_address: str | None) -> None:
+        flow.flow_data[CONF_MAC] = "001122334455"
+
+    with (
+        patch(
+            "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
+            return_value=None,
+        ),
+        patch.object(
+            flow,
+            "_async_resolve_mac_and_set_unique_id",
+            new_callable=AsyncMock,
+            side_effect=_resolve_sets_mac,
+        ),
+        patch.object(
+            flow,
+            "async_update_reload_and_abort",
+            return_value={
+                "type": FlowResultType.ABORT,
+                "reason": "reauth_successful",
+            },
+        ) as mock_update,
+    ):
+        res = await flow._async_process_intesisbox_input(
+            {CONF_IP_ADDRESS: "192.168.1.80"}
+        )
+        assert res == {
+            "type": FlowResultType.ABORT,
+            "reason": "reauth_successful",
+        }
+        assert flow.unique_id == "001122334455"
+        mock_update.assert_called_once()
+        assert mock_update.call_args.args == (reauth_entry,)
+        assert mock_update.call_args.kwargs["reason"] == "reauth_successful"
+        assert mock_update.call_args.kwargs["data"] == {
+            CONF_IP_ADDRESS: "192.168.1.80",
+            CONF_MAC: "001122334455",
+            CONF_NAME: "IntesisBox (192.168.1.80)",
+            CONF_DEVICE_TYPE: DEVICE_TYPE_INTESISBOX,
+            CONF_CONFIG_FILE: DEVICE_TYPE_TO_CONFIG_FILE[DEVICE_TYPE_INTESISBOX],
+            CONF_TOKEN: "001122334455",
+        }
+
+    # 8. Reauth success via probed mac_val when flow_data has no CONF_MAC
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_REAUTH, "entry_id": reauth_entry.entry_id}
+    flow.reauth_entry = reauth_entry
+    with (
+        patch(
+            "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
+            return_value="00:11:22:33:44:55",
+        ),
+        patch.object(
+            flow,
+            "_async_resolve_mac_and_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch.object(
+            flow,
+            "async_update_reload_and_abort",
+            return_value={
+                "type": FlowResultType.ABORT,
+                "reason": "reauth_successful",
+            },
+        ) as mock_update,
+    ):
+        res = await flow._async_process_intesisbox_input(
+            {CONF_IP_ADDRESS: "192.168.1.81"}
+        )
+        assert res["reason"] == "reauth_successful"
+        assert flow.unique_id == "001122334455"
+        mock_update.assert_called_once()
+
+    # 9. Reauth mismatch aborts via _async_abort_if_unique_id_mismatch_for_entry
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_REAUTH, "entry_id": reauth_entry.entry_id}
+    flow.reauth_entry = reauth_entry
+    with (
+        patch(
+            "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
+            return_value="AA:BB:CC:DD:EE:FF",
+        ),
+        patch.object(
+            flow,
+            "_async_resolve_mac_and_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch.object(flow, "async_update_reload_and_abort") as mock_update,
+        pytest.raises(AbortFlow) as exc_info,
+    ):
+        await flow._async_process_intesisbox_input({CONF_IP_ADDRESS: "192.168.1.80"})
+    assert exc_info.value.reason == "unique_id_mismatch"
+    mock_update.assert_not_called()
+
+    # 10. Isolated check for empty-string fallback when both flow_data[CONF_MAC] and mac_val are None
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_REAUTH, "entry_id": reauth_entry.entry_id}
+    flow.reauth_entry = reauth_entry
+    with (
+        patch(
+            "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
+            return_value=None,
+        ),
+        patch.object(
+            flow,
+            "_async_resolve_mac_and_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch.object(
+            flow, "_async_abort_if_unique_id_mismatch_for_entry", new_callable=AsyncMock
+        ) as mock_mismatch,
+        patch.object(
+            flow,
+            "async_update_reload_and_abort",
+            return_value={
+                "type": FlowResultType.ABORT,
+                "reason": "reauth_successful",
+            },
+        ),
+    ):
+        await flow._async_process_intesisbox_input({CONF_IP_ADDRESS: "192.168.1.82"})
+    mock_mismatch.assert_awaited_once_with(reauth_entry, "")
 
 
 @pytest.mark.asyncio
@@ -2051,7 +2250,7 @@ async def test_cf_helpers_create_entry_standard_and_smartthings():
 
 
 @pytest.mark.asyncio
-async def test_cf_helpers_create_entry_reauth_and_reconfigure():
+async def test_cf_helpers_create_entry_reauth_and_reconfigure(hass_mock):
     """Test _create_entry handles reauth and reconfigure sources via async_update_reload_and_abort."""
     flow = _new_flow()
 
@@ -2108,6 +2307,51 @@ async def test_cf_helpers_create_entry_reauth_and_reconfigure():
         passed_data2 = mock_update2.call_args.kwargs["data"]
         assert passed_data2["old_setting"] is True
         assert passed_data2[CONF_TOKEN] == "reconfig_token"
+
+    # 3. Reauth unique_id mismatch aborts
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="dev_1", data={})
+    hass_mock.config_entries.async_get_known_entry.return_value = entry
+    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
+
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
+    flow.reauth_entry = entry
+    flow.flow_data = {
+        CONF_DEVICE_TYPE: DEVICE_TYPE_SMARTTHINGS_HVAC,
+        CONF_DEVICE_ID: "dev_2",
+        CONF_TOKEN: "new_token",
+    }
+
+    with (
+        patch.object(flow, "async_update_reload_and_abort") as mock_update,
+        pytest.raises(AbortFlow) as exc_info,
+    ):
+        await flow._create_entry()
+
+    assert exc_info.value.reason == "unique_id_mismatch"
+    mock_update.assert_not_called()
+
+    # 4. Reconfigure pairing unique_id mismatch aborts
+    rec_entry = MockConfigEntry(domain=DOMAIN, unique_id="112233445566", data={})
+    hass_mock.config_entries.async_get_known_entry.return_value = rec_entry
+    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
+
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_RECONFIGURE, "entry_id": rec_entry.entry_id}
+    flow.flow_data = {
+        CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878,
+        CONF_MAC: "AABBCCDDEEFF",
+        CONF_TOKEN: "new_token",
+    }
+
+    with (
+        patch.object(flow, "async_update_reload_and_abort") as mock_update,
+        pytest.raises(AbortFlow) as exc_info,
+    ):
+        await flow._create_entry()
+
+    assert exc_info.value.reason == "unique_id_mismatch"
+    mock_update.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2510,123 +2754,6 @@ async def test_cf_helpers_process_reconfigure_input_success_and_pairing(hass_moc
 
 
 @pytest.mark.asyncio
-async def test_cf_helpers_create_entry_reauth_mismatch_aborts(hass_mock):
-    """Test _create_entry enforces Core _abort_if_unique_id_mismatch during reauth."""
-    entry = MockConfigEntry(domain=DOMAIN, unique_id="dev_1", data={})
-    hass_mock.config_entries.async_get_known_entry.return_value = entry
-    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
-
-    flow = _new_flow(hass_mock)
-    flow.context = {"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
-    flow.reauth_entry = entry
-    flow.flow_data = {
-        CONF_DEVICE_TYPE: DEVICE_TYPE_SMARTTHINGS_HVAC,
-        CONF_DEVICE_ID: "dev_2",
-        CONF_TOKEN: "new_token",
-    }
-
-    with (
-        patch.object(flow, "async_update_reload_and_abort") as mock_update,
-        pytest.raises(AbortFlow) as exc_info,
-    ):
-        await flow._create_entry()
-
-    assert exc_info.value.reason == "unique_id_mismatch"
-    mock_update.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_cf_helpers_create_entry_reconfigure_pairing_mismatch_aborts(hass_mock):
-    """Test _create_entry enforces Core _abort_if_unique_id_mismatch during reconfigure pairing."""
-    entry = MockConfigEntry(domain=DOMAIN, unique_id="112233445566", data={})
-    hass_mock.config_entries.async_get_known_entry.return_value = entry
-    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
-
-    flow = _new_flow(hass_mock)
-    flow.context = {"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
-    flow.flow_data = {
-        CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878,
-        CONF_MAC: "AABBCCDDEEFF",
-        CONF_TOKEN: "new_token",
-    }
-
-    with (
-        patch.object(flow, "async_update_reload_and_abort") as mock_update,
-        pytest.raises(AbortFlow) as exc_info,
-    ):
-        await flow._create_entry()
-
-    assert exc_info.value.reason == "unique_id_mismatch"
-    mock_update.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_cf_helpers_samsung_device_step_reauth_mismatch_and_mim_h03_exempt(
-    hass_mock,
-):
-    """Test early reauth unique_id mismatch check on Samsung 2878/8888 while exempting MIM-H03."""
-    hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
-
-    # 1. Port 2878 / 8888 aborts before pairing when MAC does not match entry.unique_id
-    for step_id, is_8888, dev_type in (
-        ("samsung_2878", False, DEVICE_TYPE_SAMSUNG_2878),
-        ("samsung_8888", True, DEVICE_TYPE_SAMSUNG_8888),
-    ):
-        entry = MockConfigEntry(domain=DOMAIN, unique_id="11:22:33:44:55:66", data={})
-        hass_mock.config_entries.async_get_known_entry.return_value = entry
-
-        flow = _new_flow(hass_mock)
-        flow.context = {"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
-        flow.reauth_entry = entry
-        flow.flow_data = {CONF_DEVICE_TYPE: dev_type}
-
-        with (
-            patch.object(
-                flow, "async_step_initiate_pairing", new_callable=AsyncMock
-            ) as mock_pair,
-            pytest.raises(AbortFlow) as exc_info,
-        ):
-            await flow._async_process_samsung_device_step(
-                step_id=step_id,
-                is_8888=is_8888,
-                user_input={CONF_IP_ADDRESS: "1.2.3.4", CONF_MAC: "AA:BB:CC:DD:EE:FF"},
-            )
-
-        assert exc_info.value.reason == "unique_id_mismatch"
-        mock_pair.assert_not_called()
-
-    # 2. MIM-H03 does not compare MAC against coordinator UUID unique_id before discovery
-    mim_entry = MockConfigEntry(domain=DOMAIN, unique_id="coord-uuid-999", data={})
-    hass_mock.config_entries.async_get_known_entry.return_value = mim_entry
-
-    mim_flow = _new_flow(hass_mock)
-    mim_flow.context = {"source": SOURCE_REAUTH, "entry_id": mim_entry.entry_id}
-    mim_flow.reauth_entry = mim_entry
-    mim_flow.flow_data = {CONF_DEVICE_TYPE: DEVICE_TYPE_MIM_H03}
-
-    with (
-        patch.object(
-            mim_flow,
-            "async_step_test_connection",
-            new_callable=AsyncMock,
-            return_value={"type": FlowResultType.SHOW_PROGRESS_DONE},
-        ) as mock_test_conn,
-    ):
-        res = await mim_flow._async_process_samsung_device_step(
-            step_id="mim_h03",
-            is_8888=True,
-            user_input={
-                CONF_IP_ADDRESS: "1.2.3.4",
-                CONF_MAC: "AA:BB:CC:DD:EE:FF",
-                CONF_TOKEN: "valid_tok",
-            },
-        )
-
-    assert res["type"] == FlowResultType.SHOW_PROGRESS_DONE
-    mock_test_conn.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_cf_helpers_legacy_colon_mac_and_none_uid_reauth_reconfigure(hass_mock):
     """Test legacy colon/lowercase unique_id normalization and None/empty unique_id compatibility."""
     hass_mock.config_entries.async_entry_for_domain_unique_id.return_value = None
@@ -2713,3 +2840,56 @@ async def test_cf_helpers_legacy_colon_mac_and_none_uid_reauth_reconfigure(hass_
         await legacy_flow._async_abort_if_unique_id_mismatch_for_entry(
             legacy_entry, "AABBCCDDEEFF"
         )
+
+    # 4. Behavioral raise_on_progress=False check (kills raise_on_progress=True & dropped kwarg)
+    in_progress_entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="aa:bb:cc:dd:ee:ff", data={}
+    )
+    hass_mock.config_entries.async_get_known_entry.return_value = in_progress_entry
+    in_progress_flow = _new_flow(hass_mock)
+    in_progress_flow.context = {
+        "source": SOURCE_REAUTH,
+        "entry_id": in_progress_entry.entry_id,
+    }
+    with patch.object(
+        in_progress_flow,
+        "_async_in_progress",
+        side_effect=lambda include_uninitialized=False, match_context=None: (
+            [{"context": {"source": SOURCE_USER}, "flow_id": "other_flow"}]
+            if match_context == {"unique_id": "aa:bb:cc:dd:ee:ff"}
+            else []
+        ),
+    ):
+        await in_progress_flow._async_abort_if_unique_id_mismatch_for_entry(
+            in_progress_entry, "AA:BB:CC:DD:EE:FF"
+        )
+    assert in_progress_flow.unique_id == "aa:bb:cc:dd:ee:ff"
+
+    # 5. Exact raise_on_progress=False kwarg check (kills raise_on_progress=None & boolean flips)
+    with (
+        patch.object(
+            in_progress_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+        patch.object(in_progress_flow, "_abort_if_unique_id_mismatch") as mock_mismatch,
+    ):
+        await in_progress_flow._async_abort_if_unique_id_mismatch_for_entry(
+            in_progress_entry, "AA:BB:CC:DD:EE:FF"
+        )
+    mock_set_uid.assert_awaited_once_with("aa:bb:cc:dd:ee:ff", raise_on_progress=False)
+    assert mock_set_uid.call_args.kwargs["raise_on_progress"] is False
+    mock_mismatch.assert_called_once_with()
+
+    # 6. Non-reauth/non-reconfigure source returns early
+    user_flow = _new_flow(hass_mock)
+    user_flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(
+            user_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+        patch.object(user_flow, "_abort_if_unique_id_mismatch") as mock_mismatch,
+    ):
+        await user_flow._async_abort_if_unique_id_mismatch_for_entry(
+            in_progress_entry, "DIFFERENT"
+        )
+    mock_set_uid.assert_not_awaited()
+    mock_mismatch.assert_not_called()
