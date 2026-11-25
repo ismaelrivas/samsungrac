@@ -42,6 +42,7 @@ device:
       validation_template: '{{ "valid" if "Autoclean_On" in device_state.Mode.options or "Autoclean_Off" in device_state.Mode.options else "invalid" }}'
     beep:
       type: switch
+      entity_category: config
       connection:
         params: { method: 'PUT', url: 'https://__CLIMATE_IP_HOST__:8888/devices/0/mode' }
       values:
@@ -219,6 +220,7 @@ device:
     filter_clean_alarm:
       type: string
       name: "Filter Clean Alarm"
+      entity_category: diagnostic
       status_template: >-
         {% if 'Mode' in device_state and 'options' in device_state['Mode'] -%}
           {% for option in device_state['Mode']['options'] -%}
@@ -227,12 +229,14 @@ device:
             {%- endif %}
           {%- endfor %}
         {%- endif %}
-      device_class: "problem"
+      device_class: "enum"
+      options: ["On", "Off"]
       validation_template: "{% if 'Mode' in device_state and 'options' in device_state['Mode'] and 'FilterCleanAlarm_' in (device_state['Mode']['options'] | string) %}valid{% endif %}"
 
     filter_time:
       type: number
       name: "Filter Time"
+      entity_category: diagnostic
       status_template: >-
         {% if 'Mode' in device_state and 'options' in device_state['Mode'] -%}
           {% for option in device_state['Mode']['options'] -%}
@@ -248,6 +252,7 @@ device:
     filter_alarm_time:
       type: number
       name: "Filter Alarm Time"
+      entity_category: diagnostic
       status_template: >-
         {% if 'Mode' in device_state and 'options' in device_state['Mode'] -%}
           {% for option in device_state['Mode']['options'] -%}

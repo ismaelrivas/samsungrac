@@ -66,6 +66,7 @@ async def async_setup_entry(
                     state_class=getattr(sensor_prop, "state_class", None),
                     entity_category=parsed_category,
                     icon=icon,
+                    options=getattr(sensor_prop, "options", None),
                 )
 
                 entities_to_add.append(

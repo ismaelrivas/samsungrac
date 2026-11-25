@@ -58,7 +58,12 @@ rules:
   dynamic-devices:
     status: exempt
     comment: Multi-split AC indoor units are physically hardwired and static.
-  entity-category: done
+  entity-category:
+    status: done
+    comment: >
+      Diagnostic sensors (connectivity, error codes, firmware versions, filter and
+      runtime counters) and configuration switches (beep) declare entity_category
+      in binary_sensor.py and device YAML profiles.
   entity-device-class: done
   entity-disabled-by-default:
     status: exempt

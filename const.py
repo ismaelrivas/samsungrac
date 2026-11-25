@@ -243,6 +243,7 @@ CONFIG_DEVICE_CLASS = "device_class"
 CONFIG_UNIT_OF_MEASUREMENT = "unit_of_measurement"
 CONFIG_ENTITY_CATEGORY = "entity_category"
 CONFIG_STATE_CLASS = "state_class"
+CONFIG_OPTIONS = "options"
 
 CONF_DEBUG = "debug"
 ERROR_MESSAGE = "ERROR"

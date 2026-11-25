@@ -242,6 +242,7 @@ device:
     error_status:
       type: sensor
       name: "Error Status"
+      entity_category: diagnostic
       state_node: 'ERRSTATUS'
       status_template: "{{ device_state.get('ERRSTATUS', 'OK') }}"
       icon: "mdi:alert-circle-outline"
@@ -249,6 +250,7 @@ device:
     error_code:
       type: sensor
       name: "Error Code"
+      entity_category: diagnostic
       state_node: 'ERRCODE'
       status_template: "{{ device_state.get('ERRCODE', '0') }}"
       icon: "mdi:numeric"
