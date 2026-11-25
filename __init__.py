@@ -408,9 +408,28 @@ async def async_unload_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) -
 async def async_remove_config_entry_device(
     _hass: HomeAssistant, entry: ClimateIPConfigEntry, device_entry: DeviceEntry
 ) -> bool:
-    """Remove a config entry from a device."""
+    """Allow removal of a device only if it is no longer active in this config entry."""
+    coordinators = getattr(entry, "runtime_data", None)
+    if isinstance(coordinators, dict) and coordinators:
+        active_identifiers: set[tuple[str, str]] = set()
+        if entry.unique_id:
+            active_identifiers.add((DOMAIN, entry.unique_id))
+        for coordinator in coordinators.values():
+            if identifiers := coordinator.device_info.get("identifiers"):
+                active_identifiers.update(identifiers)
+            if via_device := coordinator.device_info.get("via_device"):
+                active_identifiers.add(via_device)
+
+        if device_entry.identifiers & active_identifiers:
+            _LOGGER.debug(
+                "Blocking removal of active device %s from config entry %s",
+                device_entry.id,
+                entry.entry_id,
+            )
+            return False
+
     _LOGGER.debug(
-        "Removing device %s from config entry %s",
+        "Allowing removal of stale device %s from config entry %s",
         device_entry.id,
         entry.entry_id,
     )

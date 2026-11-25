@@ -73,8 +73,9 @@ rules:
   stale-devices:
     status: done
     comment: >
-      Each config entry represents a single physical device or gateway;
-      stale devices are automatically removed upon config entry removal.
+      Implements async_remove_config_entry_device to block removal of active
+      devices and parent gateways while allowing removal of stale devices no
+      longer present in entry.runtime_data.
 
   # ======================== PLATINUM ========================
   async-dependency:

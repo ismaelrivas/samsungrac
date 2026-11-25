@@ -182,16 +182,57 @@ async def test_async_update_listener() -> None:
     hass.config_entries.async_reload.assert_awaited_once_with("test_reload_123")
 
 
-async def test_async_remove_config_entry_device() -> None:
-    """Verify removing a child device from a config entry returns True."""
+@pytest.mark.parametrize(
+    ("identifiers", "with_via_device", "entry_unique_id", "loaded", "expected"),
+    [
+        ({(DOMAIN, "gw_unit_stale")}, True, "gw_root", True, True),
+        ({(DOMAIN, "gw_unit_1")}, True, "gw_root", True, False),
+        ({(DOMAIN, "gw_root")}, True, None, True, False),
+        ({(DOMAIN, "entry_uid")}, False, "entry_uid", True, False),
+        ({("other_domain", "gw_unit_1")}, True, "gw_root", True, True),
+        ({(DOMAIN, "any_dev")}, True, "gw_root", False, True),
+    ],
+)
+async def test_async_remove_config_entry_device(
+    identifiers: set[tuple[str, str]],
+    with_via_device: bool,
+    entry_unique_id: str | None,
+    loaded: bool,
+    expected: bool,
+) -> None:
+    """Verify active devices/gateways are blocked and stale or unloaded devices allowed."""
     hass = MagicMock(spec=HomeAssistant)
-    entry = MockConfigEntry(domain=DOMAIN, entry_id="entry_456")
+    entry = MockConfigEntry(
+        domain=DOMAIN, entry_id="entry_456", unique_id=entry_unique_id
+    )
+    if loaded:
+        coord = MagicMock()
+        dev_info: dict[str, object] = {"identifiers": {(DOMAIN, "gw_unit_1")}}
+        if with_via_device:
+            dev_info["via_device"] = (DOMAIN, "gw_root")
+        coord.device_info = dev_info
+        entry.runtime_data = {"1": coord}
+
     device_entry = MagicMock(spec=DeviceEntry)
     device_entry.id = "dev_789"
+    device_entry.identifiers = identifiers
+
+    result = await async_remove_config_entry_device(hass, entry, device_entry)
+    assert result is expected
+    assert type(result) is bool
+
+
+async def test_async_remove_config_entry_device_empty_runtime_data() -> None:
+    """Verify device removal is allowed when runtime_data is empty."""
+    hass = MagicMock(spec=HomeAssistant)
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="entry_456", unique_id="gw_root")
+    entry.runtime_data = {}
+    device_entry = MagicMock(spec=DeviceEntry)
+    device_entry.id = "dev_789"
+    device_entry.identifiers = {(DOMAIN, "gw_root")}
 
     result = await async_remove_config_entry_device(hass, entry, device_entry)
     assert result is True
-    assert type(result) is bool
 
 
 async def test_async_safe_shutdown() -> None:
