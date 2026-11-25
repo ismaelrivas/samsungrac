@@ -21,7 +21,6 @@ from custom_components.climate_ip import (
     async_setup,
     async_setup_entry,
     async_unload_entry,
-    async_update_listener,
 )
 from custom_components.climate_ip.const import (
     CONF_DEVICE_ID,
@@ -170,16 +169,6 @@ async def test_async_migrate_entry_future_version_rejected() -> None:
     assert result is False
     assert type(result) is bool
     hass.config_entries.async_update_entry.assert_not_called()
-
-
-async def test_async_update_listener() -> None:
-    """Verify options update triggers async_reload on config entry."""
-    hass = MagicMock(spec=HomeAssistant)
-    hass.config_entries.async_reload = AsyncMock(return_value=True)
-    entry = MockConfigEntry(domain=DOMAIN, entry_id="test_reload_123")
-
-    await async_update_listener(hass, entry)
-    hass.config_entries.async_reload.assert_awaited_once_with("test_reload_123")
 
 
 @pytest.mark.parametrize(
@@ -559,8 +548,8 @@ async def test_async_setup_entry_single_device_success() -> None:
         hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
             entry_reg, PLATFORMS
         )
-        entry_reg.add_update_listener.assert_called_once_with(async_update_listener)
-        entry_reg.async_on_unload.assert_called_once()
+        entry_reg.add_update_listener.assert_not_called()
+        entry_reg.async_on_unload.assert_not_called()
 
         devices_arg = mock_tasks.call_args[0][2]
         assert devices_arg == [
@@ -583,8 +572,6 @@ async def test_async_setup_entry_single_device_success() -> None:
             },
             title="ST Living Room",
         )
-        entry_st.async_on_unload = MagicMock()
-        entry_st.add_update_listener = MagicMock(return_value=MagicMock())
 
         result_st = await async_setup_entry(hass, entry_st)
         assert result_st is True
@@ -609,8 +596,6 @@ async def test_async_setup_entry_single_device_success() -> None:
             },
             title="ST Boiler",
         )
-        entry_dhw.async_on_unload = MagicMock()
-        entry_dhw.add_update_listener = MagicMock(return_value=MagicMock())
 
         result_dhw = await async_setup_entry(hass, entry_dhw)
         assert result_dhw is True
@@ -634,8 +619,6 @@ async def test_async_setup_entry_multi_device_success() -> None:
             ]
         },
     )
-    entry.async_on_unload = MagicMock()
-    entry.add_update_listener = MagicMock(return_value=MagicMock())
 
     coord1 = MagicMock()
     coord2 = MagicMock()
@@ -678,8 +661,6 @@ async def test_async_setup_entry_options_override() -> None:
             CONF_DEVICES: [{CONF_SUBDEVICE_ID: "opt_sub", CONF_NAME: "Opt Zone"}],
         },
     )
-    entry.async_on_unload = MagicMock()
-    entry.add_update_listener = MagicMock(return_value=MagicMock())
 
     coord = MagicMock()
     with (

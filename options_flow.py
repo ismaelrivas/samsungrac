@@ -5,7 +5,11 @@ from typing import Any
 
 import probatio
 
-from homeassistant.config_entries import ConfigEntry, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import UnitOfTemperature
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -37,7 +41,7 @@ from .const import (
 from .helpers import format_poll_interval, validate_poll_interval
 
 
-class OptionsFlowHandler(OptionsFlow):
+class OptionsFlowHandler(OptionsFlowWithReload):
     """Handle options flow for Climate IP."""
 
     _config_entry: ConfigEntry | None = None

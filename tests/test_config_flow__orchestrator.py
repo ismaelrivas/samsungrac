@@ -20,7 +20,7 @@ from custom_components.climate_ip.const import (
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
 )
-from homeassistant.config_entries import SOURCE_RECONFIGURE
+from homeassistant.config_entries import SOURCE_RECONFIGURE, OptionsFlowWithReload
 from homeassistant.const import CONF_DEVICE_ID, CONF_IP_ADDRESS, CONF_MAC, CONF_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
@@ -495,6 +495,8 @@ async def test_config_flow_async_get_options_flow() -> None:
     options_flow = ClimateIpConfigFlow.async_get_options_flow(mock_entry)
 
     assert isinstance(options_flow, OptionsFlowHandler)
+    assert isinstance(options_flow, OptionsFlowWithReload)
+    assert options_flow.automatic_reload is True
     assert options_flow._config_entry is None
 
 

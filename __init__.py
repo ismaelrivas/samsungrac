@@ -107,15 +107,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) 
     return True
 
 
-async def async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update."""
-    _LOGGER.debug(
-        "Configuration options updated, reloading climate_ip integration for entry %s",
-        entry.entry_id,
-    )
-    await hass.config_entries.async_reload(entry.entry_id)
-
-
 async def _async_safe_shutdown(target: Any) -> None:
     """Safely shut down a controller or coordinator if async_shutdown exists and is awaitable."""
     if hasattr(target, "async_shutdown"):
@@ -343,9 +334,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) ->
     entry.runtime_data = coordinators
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    # Add listener for options changes.
-    entry.async_on_unload(entry.add_update_listener(async_update_listener))
 
     return True
 

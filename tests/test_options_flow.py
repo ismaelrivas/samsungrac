@@ -31,6 +31,7 @@ from custom_components.climate_ip.const import (
     MIN_POLL_INTERVAL,
 )
 from custom_components.climate_ip.options_flow import OptionsFlowHandler
+from homeassistant.config_entries import OptionsFlowWithReload
 from homeassistant.const import UnitOfTemperature
 from homeassistant.helpers.selector import SelectSelectorMode, TextSelectorType
 
@@ -67,6 +68,8 @@ async def test_options_flow_handler_zero_arg():
     result = await flow.async_step_init()
     assert result["type"] == "form"
     assert flow.config_entry == entry
+    assert isinstance(flow, OptionsFlowWithReload)
+    assert flow.automatic_reload is True
 
 
 @pytest.mark.asyncio
