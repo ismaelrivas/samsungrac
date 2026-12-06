@@ -1,7 +1,6 @@
 # pylint: disable=import-outside-toplevel,line-too-long,protected-access,too-many-branches,too-many-instance-attributes,too-many-lines,too-many-locals,too-many-nested-blocks,too-many-statements
 """State management and polling for YAML-configured climate controllers."""
 
-import asyncio
 import copy
 import logging
 import time
@@ -848,9 +847,10 @@ class YamlStatePoller:
         for op in all_properties:
             op_id = getattr(op, "id", "")
             if op_id:
-                props_by_id[op_id] = op
+                if op_id not in props_by_id:
+                    props_by_id[op_id] = op
                 hass_attr = self._get_hass_attr_for_op_id(op_id)
-                if hass_attr != op_id:
+                if hass_attr != op_id and hass_attr not in props_by_id:
                     props_by_id[hass_attr] = op
 
         for prop_id, (pend_val, ts) in list(self._pending_updates.items()):
@@ -1223,15 +1223,14 @@ class YamlStatePoller:
                         exc_info=True,
                     )
 
-            if hasattr(conn, "stop_listening"):
-                await _try(conn.stop_listening())
+            try:
+                if hasattr(conn, "stop_listening"):
+                    await _try(conn.stop_listening())
 
-            if hasattr(conn, "close"):
-                await _try(conn.close())
-
-            self.controller.loader.connection = None
-
-        await asyncio.sleep(1.0)
+                if hasattr(conn, "close"):
+                    await _try(conn.close())
+            finally:
+                self.controller.loader.connection = None
 
     @property
     def last_device_state(self) -> dict[str, Any] | None:

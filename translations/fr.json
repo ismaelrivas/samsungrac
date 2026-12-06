@@ -332,7 +332,11 @@
                 "name": "Température Extérieure"
             },
             "filter_clean_alarm": {
-                "name": "Alarme Nettoyage Filtre"
+                "name": "Alarme Nettoyage Filtre",
+                "state": {
+                    "on": "Activé",
+                    "off": "Désactivé"
+                }
             },
             "filter_time": {
                 "name": "Temps Filtre"
@@ -341,10 +345,18 @@
                 "name": "Temps Alarme Filtre"
             },
             "auto_clean": {
-                "name": "Nettoyage Automatique"
+                "name": "Nettoyage Automatique",
+                "state": {
+                    "on": "Activé",
+                    "off": "Désactivé"
+                }
             },
             "purify": {
-                "name": "Purifier"
+                "name": "Purifier",
+                "state": {
+                    "on": "Activé",
+                    "off": "Désactivé"
+                }
             },
             "used_power": {
                 "name": "Consommation Électrique"

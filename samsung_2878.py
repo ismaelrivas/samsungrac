@@ -781,9 +781,10 @@ class ConnectionSamsung2878(Connection):
 
         # Stateful logging: Log when connection is re-established
         if not self._is_available:
-            _LOGGER.debug(
-                "%s Connection re-established", self.log_prefix
-            )  # pragma: no mutate
+            if self._initial_connection_done:
+                _LOGGER.debug(
+                    "%s Connection re-established", self.log_prefix
+                )  # pragma: no mutate
             self._is_available = True
             self._persistent_offline_err_logged = False
 
@@ -1065,7 +1066,7 @@ class ConnectionSamsung2878(Connection):
                         offline_type,
                     )  # pragma: no mutate
                 else:
-                    _LOGGER.error(
+                    _LOGGER.warning(
                         "%s AC %s is persistently offline. Forcing frontend unavailability.",
                         self.log_prefix,
                         offline_type,
@@ -1128,8 +1129,13 @@ class ConnectionSamsung2878(Connection):
 
     async def handle_reconnection(self) -> bool:
         """Handle the reconnection process."""
-        # Stateful logging: Log INFO only when the state changes from available to unavailable.
-        if self._is_available:
+        # Stateful logging: Log INFO only when an established connection is lost.
+        if not self._initial_connection_done:
+            _LOGGER.debug(
+                "%s Establishing initial connection...", self.log_prefix
+            )  # pragma: no mutate
+            self._is_available = False
+        elif self._is_available:
             _LOGGER.info(
                 "%s Connection lost. Attempting to reconnect...", self.log_prefix
             )  # pragma: no mutate

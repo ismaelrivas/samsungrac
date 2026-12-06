@@ -2,6 +2,7 @@
 """Tests for the ClimateIP sensor platform and entity."""
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -31,6 +32,7 @@ class DummyProperty:
         category: str | None = None,
         value_is_string: bool = False,
         options: list[str] | None = None,
+        value: Any = None,
     ) -> None:
         self.id = prop_id
         self._valid = is_valid
@@ -42,6 +44,7 @@ class DummyProperty:
         self.entity_category = category
         self.value_is_string = value_is_string
         self.options = options
+        self.value = value
 
     def is_valid(self, _state) -> bool:
         return self._valid
@@ -56,9 +59,8 @@ def base_sensor_entity() -> ClimateIpSensor:
     mock_coord.device_info = {"identifiers": {("climate_ip", "test_mac_123")}}
     mock_coord.controller = MagicMock()
     mock_coord.controller.device_state = {"temp": 22.5}
-    mock_coord.controller.get_property.return_value = 22.5
 
-    prop = DummyProperty(prop_id="target_temp", is_valid=True)
+    prop = DummyProperty(prop_id="target_temp", is_valid=True, value=22.5)
 
     desc = SensorEntityDescription(
         key="target_temp",
@@ -101,9 +103,8 @@ def test_sensor_sync_data_on_init() -> None:
     mock_coord.device_info = {"identifiers": {("climate_ip", "test_mac_123")}}
     mock_coord.controller = MagicMock()
     mock_coord.controller.device_state = {}
-    mock_coord.controller.get_property.return_value = "21.5"
 
-    prop = DummyProperty(prop_id="temp", is_valid=True)
+    prop = DummyProperty(prop_id="temp", is_valid=True, value="21.5")
     desc = SensorEntityDescription(key="temp")
 
     sensor = ClimateIpSensor(mock_coord, desc, prop)
@@ -111,15 +112,38 @@ def test_sensor_sync_data_on_init() -> None:
 
 
 def test_update_state_none_value(base_sensor_entity: ClimateIpSensor) -> None:
-    """Verify None value resets native value without error."""
-    base_sensor_entity.coordinator.controller.get_property.return_value = None
+    """Verify None value resets native value without calling controller.get_property."""
+    base_sensor_entity._property.value = None
+    base_sensor_entity.coordinator.controller.get_property.return_value = "stale_switch"
     base_sensor_entity._attr_native_value = 10.0
 
     base_sensor_entity._update_state()
     assert base_sensor_entity._attr_native_value is None
-    base_sensor_entity.coordinator.controller.get_property.assert_called_with(
-        "target_temp"
+    base_sensor_entity.coordinator.controller.get_property.assert_not_called()
+
+
+def test_update_state_avoids_operation_name_collision(
+    base_sensor_entity: ClimateIpSensor,
+) -> None:
+    """Verify sensor reads self._property.value directly instead of colliding with operations."""
+    base_sensor_entity._property = DummyProperty(
+        prop_id="auto_clean",
+        is_valid=True,
+        device_class="enum",
+        value_is_string=True,
+        options=["on", "off"],
+        value="off",
     )
+    base_sensor_entity.entity_description = SensorEntityDescription(
+        key="auto_clean",
+        device_class=SensorDeviceClass.ENUM,
+        options=["on", "off"],
+    )
+    base_sensor_entity.coordinator.controller.get_property.return_value = "Off"
+
+    base_sensor_entity._update_state()
+    assert base_sensor_entity.native_value == "off"
+    base_sensor_entity.coordinator.controller.get_property.assert_not_called()
 
 
 @patch("custom_components.climate_ip.sensor._LOGGER.warning")
@@ -127,7 +151,7 @@ def test_update_state_unknown_value(
     mock_logger_warning: MagicMock, base_sensor_entity: ClimateIpSensor
 ) -> None:
     """Verify STATE_UNKNOWN resets native value and bypasses float conversion."""
-    base_sensor_entity.coordinator.controller.get_property.return_value = STATE_UNKNOWN
+    base_sensor_entity._property.value = STATE_UNKNOWN
     base_sensor_entity._attr_native_value = 10.0
 
     base_sensor_entity._update_state()
@@ -137,10 +161,10 @@ def test_update_state_unknown_value(
 
 def test_update_state_unique_id_property(base_sensor_entity: ClimateIpSensor) -> None:
     """Verify UniqueIdProperty casts raw value to string without float conversion."""
-    prop = DummyProperty(prop_id="mac", is_valid=True)
+    prop = DummyProperty(prop_id="mac", is_valid=True, value=12345)
     prop.__class__ = UniqueIdProperty
+    prop._value = 12345
     base_sensor_entity._property = prop
-    base_sensor_entity.coordinator.controller.get_property.return_value = 12345
 
     base_sensor_entity._update_state()
     assert base_sensor_entity.native_value == "12345"
@@ -150,7 +174,7 @@ def test_update_state_unique_id_property(base_sensor_entity: ClimateIpSensor) ->
 def test_update_state_string_property(base_sensor_entity: ClimateIpSensor) -> None:
     """Verify value_is_string casts raw value to string without float conversion."""
     base_sensor_entity._property.value_is_string = True
-    base_sensor_entity.coordinator.controller.get_property.return_value = "auto_mode"
+    base_sensor_entity._property.value = "auto_mode"
 
     base_sensor_entity._update_state()
     assert base_sensor_entity.native_value == "auto_mode"
@@ -159,7 +183,7 @@ def test_update_state_string_property(base_sensor_entity: ClimateIpSensor) -> No
 
 def test_update_state_valid_float(base_sensor_entity: ClimateIpSensor) -> None:
     """Verify numeric string is parsed as float."""
-    base_sensor_entity.coordinator.controller.get_property.return_value = "23.7"
+    base_sensor_entity._property.value = "23.7"
     base_sensor_entity._property.value_is_string = False
 
     base_sensor_entity._update_state()
@@ -175,15 +199,13 @@ def test_update_state_float_parsing_failure(
     base_sensor_entity._property.value_is_string = False
 
     # Test ValueError
-    base_sensor_entity.coordinator.controller.get_property.return_value = "not_a_number"
+    base_sensor_entity._property.value = "not_a_number"
     base_sensor_entity._attr_native_value = 50.0
     base_sensor_entity._update_state()
     assert base_sensor_entity._attr_native_value is None
 
     # Test TypeError
-    base_sensor_entity.coordinator.controller.get_property.return_value = [
-        "invalid_type"
-    ]
+    base_sensor_entity._property.value = ["invalid_type"]
     base_sensor_entity._attr_native_value = 50.0
     base_sensor_entity._update_state()
     assert base_sensor_entity._attr_native_value is None
@@ -197,11 +219,11 @@ def test_sensor_handle_coordinator_update_valid(
     """Verify valid update triggers _update_state and async_write_ha_state."""
     target_state = {"temp": 25.0}
     base_sensor_entity.coordinator.controller.device_state = target_state
-    base_sensor_entity.coordinator.controller.get_property.return_value = "25.0"
     mock_prop = MagicMock(spec=DummyProperty)
     mock_prop.id = "target_temp"
     mock_prop.is_valid.return_value = True
     mock_prop.value_is_string = False
+    mock_prop.value = "25.0"
     base_sensor_entity._property = mock_prop
 
     with patch.object(base_sensor_entity, "async_write_ha_state") as mock_write:
@@ -592,7 +614,91 @@ def test_yaml_profiles_sensor_device_classes_valid() -> None:
                     assert isinstance(prop.options, list) and prop.options, (
                         f"{yaml_file}:{sensor_key} enum sensor missing options"
                     )
+                    assert all(opt == opt.lower() for opt in prop.options), (
+                        f"{yaml_file}:{sensor_key} enum options must be lowercase: {prop.options}"
+                    )
 
             if yaml_file == "samsungrac.yaml" and sensor_key == "filter_clean_alarm":
                 assert prop.device_class == "enum"
-                assert prop.options == ["On", "Off"]
+                assert prop.options == ["on", "off"]
+
+
+def test_yaml_sensor_templates_enum_casing_and_rounding() -> None:
+    """Verify YAML status_template rendering for lowercase enum sensors and round() precedence."""
+    base_dir = Path(__file__).resolve().parent.parent
+    connection_base = MagicMock()
+    controller = MagicMock()
+    controller.hass = MagicMock(data={})
+
+    yaml_2878 = yaml.safe_load(
+        (base_dir / "samsung_2878.yaml").read_text(encoding="utf-8")
+    )
+    sensors_2878 = yaml_2878["device"]["sensors"]
+
+    auto_clean_prop = create_property(
+        "auto_clean", sensors_2878["auto_clean"], connection_base, controller
+    )
+    assert auto_clean_prop is not None
+    assert auto_clean_prop.options == ["on", "off"]
+    assert (
+        auto_clean_prop.calculate_value_from_state({"AC_ADD_AUTOCLEAN": "Off"}) == "off"
+    )
+    assert (
+        auto_clean_prop.calculate_value_from_state({"AC_ADD_AUTOCLEAN": "On"}) == "on"
+    )
+
+    purify_prop = create_property(
+        "purify", sensors_2878["purify"], connection_base, controller
+    )
+    assert purify_prop is not None
+    assert purify_prop.options == ["on", "off"]
+    assert purify_prop.calculate_value_from_state({"AC_ADD_SPI": "Off"}) == "off"
+    assert purify_prop.calculate_value_from_state({"AC_ADD_SPI": "On"}) == "on"
+
+    used_time_prop = create_property(
+        "used_time", sensors_2878["used_time"], connection_base, controller
+    )
+    assert used_time_prop is not None
+    used_time_raw = used_time_prop.calculate_value_from_state(
+        {"AC_ADD2_USEDTIME": 21940}
+    )
+    assert str(used_time_raw) == "365.67"
+    used_time_prop.value = used_time_raw
+    assert used_time_prop.value == 365.67
+
+    filter_use_prop = create_property(
+        "filter_use_time", sensors_2878["filter_use_time"], connection_base, controller
+    )
+    assert filter_use_prop is not None
+    filter_raw_1 = filter_use_prop.calculate_value_from_state(
+        {"AC_ADD2_FILTER_USE_TIME": 123}
+    )
+    assert str(filter_raw_1) == "12.3"
+    filter_raw_2 = filter_use_prop.calculate_value_from_state(
+        {"AC_ADD2_FILTER_USE_TIME": 123.45}
+    )
+    assert str(filter_raw_2) == "12.3"
+
+    yaml_rac = yaml.safe_load(
+        (base_dir / "samsungrac.yaml").read_text(encoding="utf-8")
+    )
+    filter_alarm_prop = create_property(
+        "filter_clean_alarm",
+        yaml_rac["device"]["sensors"]["filter_clean_alarm"],
+        connection_base,
+        controller,
+    )
+    assert filter_alarm_prop is not None
+    assert filter_alarm_prop.options == ["on", "off"]
+    assert (
+        filter_alarm_prop.calculate_value_from_state(
+            {"Mode": {"options": ["FilterCleanAlarm_0"]}}
+        )
+        == "off"
+    )
+    assert (
+        filter_alarm_prop.calculate_value_from_state(
+            {"Mode": {"options": ["FilterCleanAlarm_1"]}}
+        )
+        == "on"
+    )

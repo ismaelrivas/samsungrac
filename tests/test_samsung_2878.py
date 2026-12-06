@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import logging
 import os
 from pathlib import Path
 import socket
@@ -1523,8 +1524,11 @@ def _failed_future(err: Exception) -> asyncio.Future[bytes]:
 # ============================================================================
 
 
-def test_force_unavailability_if_needed(connection: ConnectionSamsung2878) -> None:
-    """Verify threshold, initial-setup suppression, and controller callback dispatch."""
+def test_force_unavailability_if_needed(
+    connection: ConnectionSamsung2878,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify threshold, initial-setup suppression, warning level, and controller callback dispatch."""
     sig = inspect.signature(ConnectionSamsung2878._force_unavailability_if_needed)
     assert sig.parameters["offline_type"].default == "Network"
 
@@ -1554,14 +1558,23 @@ def test_force_unavailability_if_needed(connection: ConnectionSamsung2878) -> No
     ctrl.on_connection_failed_callback.assert_called_once()
     assert connection._persistent_offline_err_logged is True
 
-    # Retries == 2 after connected once -> fires panic callback once, suppresses on repeat
+    # Retries == 2 after connected once -> logs WARNING (not ERROR) and fires panic callback once
     connection._persistent_offline_err_logged = False
     connection._initial_connection_done = True
     ctrl.on_connection_failed_callback.reset_mock()
-    connection._force_unavailability_if_needed("Service")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        connection._force_unavailability_if_needed("Service")
     ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
     ctrl.on_connection_failed_callback.assert_called_once()
     assert connection._persistent_offline_err_logged is True
+    offline_records = [
+        r
+        for r in caplog.records
+        if "is persistently offline. Forcing frontend unavailability." in r.message
+    ]
+    assert len(offline_records) == 1
+    assert offline_records[0].levelno == logging.WARNING
 
     ctrl.on_offline_callback.reset_mock()
     ctrl.on_connection_failed_callback.reset_mock()
@@ -2385,3 +2398,86 @@ async def test_ssl_config_deferred_persistence_and_copy(
             "cert": None,
             "cipher_name": "PREV",
         }
+
+
+async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify cold start logs DEBUG instead of misleading INFO 'Connection lost'."""
+    real_logger = logging.getLogger("test.samsung_2878.cold_start")
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        real_logger,
+    )
+
+    with (
+        patch.object(
+            conn,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            conn,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        caplog.at_level(logging.DEBUG, logger="test.samsung_2878.cold_start"),
+    ):
+        # 1. Cold start: _initial_connection_done is False -> DEBUG, no INFO "Connection lost"
+        assert conn._initial_connection_done is False
+        assert conn._is_available is True
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.DEBUG
+            and "Establishing initial connection..." in r.message
+            for r in caplog.records
+        )
+        assert not any("Connection lost" in r.message for r in caplog.records)
+
+        # 2. Initial _on_connection_ready: logs INFO "Connection ready", NOT "Connection re-established"
+        caplog.clear()
+        conn._on_connection_ready()
+        assert conn._is_available is True
+        assert conn._initial_connection_done is True
+        assert any(
+            r.levelno == logging.INFO and "Connection ready" in r.message
+            for r in caplog.records
+        )
+        assert not any("Connection re-established" in r.message for r in caplog.records)
+
+        # 3. Real disconnect after established session -> INFO "Connection lost"
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.INFO
+            and "Connection lost. Attempting to reconnect..." in r.message
+            for r in caplog.records
+        )
+
+        # 4. Subsequent retry while already down -> DEBUG "Connection is down", no INFO
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.DEBUG
+            and "Connection is down. Attempting to reconnect..." in r.message
+            for r in caplog.records
+        )
+        assert not any(r.levelno == logging.INFO for r in caplog.records)
+
+        # 5. Recovery _on_connection_ready -> logs DEBUG "Connection re-established"
+        caplog.clear()
+        conn._on_connection_ready()
+        assert conn._is_available is True
+        assert any(
+            r.levelno == logging.DEBUG and "Connection re-established" in r.message
+            for r in caplog.records
+        )

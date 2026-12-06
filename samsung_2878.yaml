@@ -212,7 +212,7 @@ device:
       entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_USEDTIME | float(0)) / 60
       # Converts minutes to hours.
-      status_template: '{{ (device_state.get("AC_ADD2_USEDTIME", 0) | float(0)) / 60 | round(2) }}'
+      status_template: '{{ ((device_state.get("AC_ADD2_USEDTIME", 0) | float(0)) / 60) | round(2) }}'
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
@@ -224,7 +224,7 @@ device:
       name: "Filter Usage Time"
       entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_FILTER_USE_TIME | float(0)) / 10
-      status_template: '{{ (device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0)) / 10 | round(1) }}'
+      status_template: '{{ ((device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0)) / 10) | round(1) }}'
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
@@ -272,15 +272,15 @@ device:
     auto_clean:
       type: string
       name: "Auto Clean"
-      status_template: '{{ device_state.AC_ADD_AUTOCLEAN }}'
+      status_template: '{{ device_state.AC_ADD_AUTOCLEAN | lower }}'
       device_class: "enum"
-      options: ["On", "Off"]
+      options: ["on", "off"]
       validation_template: '{% if "AC_ADD_AUTOCLEAN" in device_state %}valid{% endif %}'
 
     purify:
       type: string
       name: "Purify"
-      status_template: '{{ device_state.AC_ADD_SPI }}'
+      status_template: '{{ device_state.AC_ADD_SPI | lower }}'
       device_class: "enum"
-      options: ["On", "Off"]
+      options: ["on", "off"]
       validation_template: '{% if "AC_ADD_SPI" in device_state %}valid{% endif %}'

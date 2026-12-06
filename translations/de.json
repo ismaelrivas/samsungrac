@@ -332,7 +332,11 @@
                 "name": "Außentemperatur"
             },
             "filter_clean_alarm": {
-                "name": "Filterreinigung Alarm"
+                "name": "Filterreinigung Alarm",
+                "state": {
+                    "on": "Ein",
+                    "off": "Aus"
+                }
             },
             "filter_time": {
                 "name": "Filterzeit"
@@ -341,10 +345,18 @@
                 "name": "Filter Alarmzeit"
             },
             "auto_clean": {
-                "name": "Automatische Reinigung"
+                "name": "Automatische Reinigung",
+                "state": {
+                    "on": "Ein",
+                    "off": "Aus"
+                }
             },
             "purify": {
-                "name": "Reinigen"
+                "name": "Reinigen",
+                "state": {
+                    "on": "Ein",
+                    "off": "Aus"
+                }
             },
             "used_power": {
                 "name": "Stromverbrauch"

@@ -1,5 +1,6 @@
 """Canonical orthogonal test suite for YamlStatePoller."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1424,7 +1425,7 @@ async def test_initial_device_discovery() -> None:
 
 @pytest.mark.asyncio
 async def test_async_shutdown() -> None:
-    """Test poller connection shutdown and exception handling."""
+    """Test poller connection shutdown without blocking sleep and with CancelledError cleanup."""
     ctrl = DummyController()
     poller = YamlStatePoller(ctrl)
 
@@ -1433,23 +1434,61 @@ async def test_async_shutdown() -> None:
     conn.close = AsyncMock()
     ctrl.loader.connection = conn
 
-    with patch(
-        "custom_components.climate_ip.controller_yaml_polling.asyncio.sleep",
-        AsyncMock(),
-    ) as mock_sleep:
+    with patch("asyncio.sleep", AsyncMock()) as mock_sleep:
         await poller.async_shutdown()
-        mock_sleep.assert_awaited_once_with(1.0)
+        mock_sleep.assert_not_called()
         conn.stop_listening.assert_awaited_once()
         conn.close.assert_awaited_once()
         assert ctrl.loader.connection is None
 
     ctrl.loader.connection = None
-    with patch(
-        "custom_components.climate_ip.controller_yaml_polling.asyncio.sleep",
-        AsyncMock(),
-    ) as mock_sleep:
+    with patch("asyncio.sleep", AsyncMock()) as mock_sleep:
         await poller.async_shutdown()
-        mock_sleep.assert_awaited_once_with(1.0)
+        mock_sleep.assert_not_called()
+
+    # CancelledError propagates while still clearing connection reference
+    conn_cancel = AsyncMock()
+    conn_cancel.stop_listening = AsyncMock(side_effect=asyncio.CancelledError())
+    conn_cancel.close = AsyncMock()
+    ctrl.loader.connection = conn_cancel
+    with pytest.raises(asyncio.CancelledError):
+        await poller.async_shutdown()
+    assert ctrl.loader.connection is None
+    conn_cancel.close.assert_not_called()
+
+
+def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -> None:
+    """Verify props_by_id keeps first-wins operation when a sensor shares the same id."""
+    ctrl = DummyController()
+    poller = YamlStatePoller(ctrl)
+
+    switch_op = MagicMock(id="auto_clean")
+    del switch_op.should_evict_all_locks
+    switch_op.convert_hass_to_dev.return_value = "On"
+    switch_op.calculate_value_from_state.return_value = "off"
+
+    homonymous_sensor = MagicMock(id="auto_clean")
+    del homonymous_sensor.should_evict_all_locks
+    del homonymous_sensor.convert_hass_to_dev
+    homonymous_sensor.calculate_value_from_state.return_value = "off"
+
+    poller._get_state_node_from_prop = MagicMock(return_value="AC_ADD_AUTOCLEAN")
+    poller._get_hass_attr_for_op_id = MagicMock(return_value="auto_clean")
+
+    dev_state: dict[str, Any] = {"AC_ADD_AUTOCLEAN": "Off"}
+    with patch("time.monotonic", return_value=101.0):
+        poller._pending_updates = {"auto_clean": ("on", 100.0)}
+        poller._apply_anti_flicker_locks(
+            [switch_op, homonymous_sensor],
+            dev_state,
+            {"AC_ADD_AUTOCLEAN": "Off"},
+            is_prediction=False,
+            changed_keys=None,
+        )
+
+    assert switch_op.value == "on"
+    assert dev_state["AC_ADD_AUTOCLEAN"] == "On"
+    switch_op.convert_hass_to_dev.assert_called_once_with("on")
 
 
 def test_pure_network_state_selects_unit_by_id() -> None:

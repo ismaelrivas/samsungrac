@@ -12,6 +12,8 @@ from custom_components.climate_ip import (
     CONFIG_ENTRY_VERSION,
     DEFAULT_UNKNOWN,
     PLATFORMS,
+    _async_link_subdevices_to_gateway,
+    _async_register_gateway_device,
     _async_safe_shutdown,
     _async_setup_single_device,
     _build_device_setup_tasks,
@@ -29,18 +31,24 @@ from custom_components.climate_ip.const import (
     CONF_NAME,
     CONF_SSL_CONFIG_KEY,
     CONF_SUBDEVICE_ID,
+    DEVICE_TYPE_INTESISBOX,
+    DEVICE_TYPE_MIM_H03,
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    MANUFACTURER_INTESIS,
+    MANUFACTURER_SAMSUNG,
     SERVICE_RELOAD,
     SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
 from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -174,19 +182,34 @@ async def test_async_migrate_entry_future_version_rejected() -> None:
 
 
 @pytest.mark.parametrize(
-    ("identifiers", "with_via_device", "entry_unique_id", "loaded", "expected"),
+    (
+        "device_id",
+        "identifiers",
+        "via_device_id",
+        "entry_unique_id",
+        "loaded",
+        "expected",
+    ),
     [
-        ({(DOMAIN, "gw_unit_stale")}, True, "gw_root", True, True),
-        ({(DOMAIN, "gw_unit_1")}, True, "gw_root", True, False),
-        ({(DOMAIN, "gw_root")}, True, None, True, False),
-        ({(DOMAIN, "entry_uid")}, False, "entry_uid", True, False),
-        ({("other_domain", "gw_unit_1")}, True, "gw_root", True, True),
-        ({(DOMAIN, "any_dev")}, True, "gw_root", False, True),
+        ("dev_789", {(DOMAIN, "gw_unit_stale")}, "gw_dev_id", "gw_root", True, True),
+        ("dev_789", {(DOMAIN, "gw_unit_1")}, "gw_dev_id", "gw_root", True, False),
+        ("gw_dev_id", {(DOMAIN, "gw_root")}, "gw_dev_id", None, True, False),
+        ("dev_789", {(DOMAIN, "entry_uid")}, None, "entry_uid", True, False),
+        (
+            "dev_789",
+            {("other_domain", "gw_unit_1")},
+            "gw_dev_id",
+            "gw_root",
+            True,
+            True,
+        ),
+        ("dev_789", {(DOMAIN, "any_dev")}, "gw_dev_id", "gw_root", False, True),
     ],
 )
 async def test_async_remove_config_entry_device(
+    device_id: str,
     identifiers: set[tuple[str, str]],
-    with_via_device: bool,
+    via_device_id: str | None,
     entry_unique_id: str | None,
     loaded: bool,
     expected: bool,
@@ -199,13 +222,13 @@ async def test_async_remove_config_entry_device(
     if loaded:
         coord = MagicMock()
         dev_info: dict[str, object] = {"identifiers": {(DOMAIN, "gw_unit_1")}}
-        if with_via_device:
-            dev_info["via_device"] = (DOMAIN, "gw_root")
+        if via_device_id is not None:
+            dev_info["via_device_id"] = via_device_id
         coord.device_info = dev_info
         entry.runtime_data = {"1": coord}
 
     device_entry = MagicMock(spec=DeviceEntry)
-    device_entry.id = "dev_789"
+    device_entry.id = device_id
     device_entry.identifiers = identifiers
 
     result = await async_remove_config_entry_device(hass, entry, device_entry)
@@ -362,7 +385,7 @@ async def test_async_setup_single_device_success() -> None:
         )
         mock_coord.return_value = coord
 
-        # 1. Without CONF_DEVICES: device_info is None, parent_unique_id is None
+        # 1. Without CONF_DEVICES: device_info is None
         entry_single = MockConfigEntry(
             domain=DOMAIN, data={"ip_address": "1.1.1.1"}, unique_id="SINGLE_UID"
         )
@@ -383,12 +406,10 @@ async def test_async_setup_single_device_success() -> None:
             hass=hass,
             session=session_marker,
         )
-        mock_coord.assert_called_once_with(
-            hass, ctrl, entry_single, device_info=None, parent_unique_id=None
-        )
+        mock_coord.assert_called_once_with(hass, ctrl, entry_single, device_info=None)
         coord.async_config_entry_first_refresh.assert_awaited_once()
 
-        # 2. With CONF_DEVICES and MAIN_DEVICE_ID: parent_unique_id remains None
+        # 2. With CONF_DEVICES and MAIN_DEVICE_ID: device_info passed without via_device_id
         mock_yaml.reset_mock()
         mock_coord.reset_mock()
         entry_multi = MockConfigEntry(
@@ -410,10 +431,9 @@ async def test_async_setup_single_device_success() -> None:
             ctrl,
             entry_multi,
             device_info={"model": "AC_Main"},
-            parent_unique_id=None,
         )
 
-        # 3. With CONF_DEVICES and sub-device ID: parent_unique_id is entry.unique_id
+        # 3. With CONF_DEVICES and sub-device ID: device_info forwarded cleanly
         mock_coord.reset_mock()
         dev_id, res_coord = await _async_setup_single_device(
             hass,
@@ -429,7 +449,6 @@ async def test_async_setup_single_device_success() -> None:
             ctrl,
             entry_multi,
             device_info={"model": "AC_Sub"},
-            parent_unique_id="MULTI_UID",
         )
 
 
@@ -942,3 +961,131 @@ async def test_ssl_config_update_does_not_reload_entry() -> None:
 
         assert entry.data[CONF_SSL_CONFIG_KEY] == new_ssl_cfg
         hass.config_entries.async_reload.assert_not_awaited()
+
+
+def test_async_register_gateway_device_and_link_subdevices() -> None:
+    """Verify gateway device registration and via_device_id linking for multi-unit entries."""
+    hass = MagicMock(spec=HomeAssistant)
+    dev_reg = MagicMock()
+    dev_reg.async_get_or_create.return_value = MagicMock(id="gw_reg_id_1")
+
+    with patch(
+        "custom_components.climate_ip.dr.async_get", return_value=dev_reg
+    ) as mock_get:
+        # 1. Missing entry.unique_id returns None without touching registry
+        entry_no_uid = MockConfigEntry(
+            domain=DOMAIN, entry_id="e_no_uid", unique_id=None
+        )
+        assert _async_register_gateway_device(hass, entry_no_uid) is None
+        mock_get.assert_not_called()
+
+        # 2. Valid MIM-H03 gateway registers with formatted MAC, Samsung manufacturer, and model
+        entry_mim = MockConfigEntry(
+            domain=DOMAIN,
+            entry_id="e_mim",
+            unique_id="702C1F80-MIM",
+            title="Fallback Title",
+            data={
+                CONF_DEVICE_TYPE: DEVICE_TYPE_MIM_H03,
+                CONF_NAME: "  MIM Gateway  ",
+                CONF_MAC: "BC8CCD5B8811",
+            },
+        )
+        assert _async_register_gateway_device(hass, entry_mim) == "gw_reg_id_1"
+        dev_reg.async_get_or_create.assert_called_once_with(
+            config_entry_id="e_mim",
+            identifiers={(DOMAIN, "702C1F80-MIM")},
+            connections={(dr.CONNECTION_NETWORK_MAC, "bc:8c:cd:5b:88:11")},
+            manufacturer=MANUFACTURER_SAMSUNG,
+            model="MIM-H03",
+            name="MIM Gateway",
+        )
+
+        # 3. IntesisBox with malformed MAC falls back to empty connections and entry.title
+        dev_reg.async_get_or_create.reset_mock()
+        entry_intesis = MockConfigEntry(
+            domain=DOMAIN,
+            entry_id="e_int",
+            unique_id="001DC9A2C911",
+            title="Intesis Hub",
+            data={
+                CONF_DEVICE_TYPE: DEVICE_TYPE_INTESISBOX,
+                CONF_NAME: "   ",
+                CONF_MAC: "not-a-mac",
+            },
+        )
+        with patch(
+            "custom_components.climate_ip.dr.format_mac",
+            side_effect=ValueError("invalid mac"),
+        ):
+            assert _async_register_gateway_device(hass, entry_intesis) == "gw_reg_id_1"
+        dev_reg.async_get_or_create.assert_called_once_with(
+            config_entry_id="e_int",
+            identifiers={(DOMAIN, "001DC9A2C911")},
+            connections=set(),
+            manufacturer=MANUFACTURER_INTESIS,
+            model=None,
+            name="Intesis Hub",
+        )
+
+        # 4. _async_link_subdevices_to_gateway skips MAIN_DEVICE_ID-only setups
+        dev_reg.async_get_or_create.reset_mock()
+        main_coord = MagicMock()
+        _async_link_subdevices_to_gateway(hass, entry_mim, {MAIN_DEVICE_ID: main_coord})
+        dev_reg.async_get_or_create.assert_not_called()
+        main_coord.set_via_device_id.assert_not_called()
+
+        # 5. Links sub-device coordinators only, leaving MAIN_DEVICE_ID untouched
+        sub1 = MagicMock()
+        sub2 = MagicMock()
+        _async_link_subdevices_to_gateway(
+            hass,
+            entry_mim,
+            {MAIN_DEVICE_ID: main_coord, "032001000": sub1, "032001002": sub2},
+        )
+        main_coord.set_via_device_id.assert_not_called()
+        sub1.set_via_device_id.assert_called_once_with("gw_reg_id_1")
+        sub2.set_via_device_id.assert_called_once_with("gw_reg_id_1")
+
+
+async def test_async_setup_entry_multi_device_links_gateway() -> None:
+    """Verify async_setup_entry registers gateway and links sub-devices via via_device_id."""
+    hass = MagicMock(spec=HomeAssistant)
+    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="entry_mim_setup",
+        unique_id="GW_UID_1",
+        data={
+            CONF_DEVICE_TYPE: DEVICE_TYPE_MIM_H03,
+            CONF_DEVICES: [
+                {CONF_SUBDEVICE_ID: "032001000", CONF_NAME: "Living Room"},
+                {CONF_SUBDEVICE_ID: "032001002", CONF_NAME: "Bedroom"},
+            ],
+        },
+    )
+
+    coord1 = MagicMock()
+    coord2 = MagicMock()
+    dev_reg = MagicMock()
+    dev_reg.async_get_or_create.return_value = MagicMock(id="gw_entry_dev_id")
+
+    with (
+        patch("custom_components.climate_ip.async_get_clientsession"),
+        patch(
+            "custom_components.climate_ip._build_device_setup_tasks",
+            return_value=[
+                AsyncMock(return_value=("032001000", coord1))(),
+                AsyncMock(return_value=("032001002", coord2))(),
+            ],
+        ),
+        patch("custom_components.climate_ip.dr.async_get", return_value=dev_reg),
+    ):
+        assert await async_setup_entry(hass, entry) is True
+        dev_reg.async_get_or_create.assert_called_once()
+        coord1.set_via_device_id.assert_called_once_with("gw_entry_dev_id")
+        coord2.set_via_device_id.assert_called_once_with("gw_entry_dev_id")
+        hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
+            entry, PLATFORMS
+        )

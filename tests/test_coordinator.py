@@ -1060,13 +1060,13 @@ def test_05_coordinator_init_device_info() -> None:
             ctrl,  # type: ignore[arg-type]
             base_entry,  # type: ignore[arg-type]
             device_info={CONF_SUBDEVICE_ID: "0", CONF_NAME: "  Bedroom  "},
-            parent_unique_id="gateway_uid",
+            via_device_id="gateway_dev_id",
         )
         assert coord_sub_parent.device_info == {
             "identifiers": {(DOMAIN, "ac_main")},
             "name": "ID 0 (Bedroom)",
             "manufacturer": MANUFACTURER_SAMSUNG,
-            "via_device": (DOMAIN, "gateway_uid"),
+            "via_device_id": "gateway_dev_id",
         }
 
         coord_sub_redundant = SamsungClimateCoordinator(
@@ -1074,13 +1074,15 @@ def test_05_coordinator_init_device_info() -> None:
             ctrl,  # type: ignore[arg-type]
             base_entry,  # type: ignore[arg-type]
             device_info={CONF_SUBDEVICE_ID: "0", CONF_NAME: "ID 0 (Bedroom)"},
-            parent_unique_id=None,
+            via_device_id=None,
         )
         assert coord_sub_redundant.device_info == {
             "identifiers": {(DOMAIN, "ac_main")},
             "name": "ID 0 (Bedroom)",
             "manufacturer": MANUFACTURER_SAMSUNG,
         }
+        coord_sub_redundant.set_via_device_id("linked_gw_id")
+        assert coord_sub_redundant.device_info["via_device_id"] == "linked_gw_id"
 
         coord_sub_unnamed = SamsungClimateCoordinator(
             hass,  # type: ignore[arg-type]

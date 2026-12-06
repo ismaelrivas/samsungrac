@@ -192,8 +192,8 @@ class ClimateIP(SamsungClimateEntity, ClimateEntity):
         if mode == HVACMode.FAN_ONLY:
             return HVACAction.FAN
 
-        current = self.current_temperature
-        target = self.target_temperature
+        current = self.native_current_temperature
+        target = self.native_target_temperature
 
         if mode == HVACMode.COOL:
             return (
@@ -222,14 +222,14 @@ class ClimateIP(SamsungClimateEntity, ClimateEntity):
         return HVACAction.IDLE
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current temperature."""
         return (
             self.coordinator.data.current_temperature if self.coordinator.data else None
         )
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the target temperature."""
         return (
             self.coordinator.data.target_temperature if self.coordinator.data else None
@@ -291,9 +291,26 @@ class ClimateIP(SamsungClimateEntity, ClimateEntity):
         return list(self.coordinator.data.preset_modes) if self.coordinator.data else []
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the temperature unit used for display."""
         return self.hass.config.units.temperature_unit
+
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+
+        @property
+        def current_temperature(self) -> float | None:
+            """Return the current temperature (Home Assistant < 2026.11 fallback)."""
+            return self.native_current_temperature
+
+        @property
+        def target_temperature(self) -> float | None:
+            """Return the target temperature (Home Assistant < 2026.11 fallback)."""
+            return self.native_target_temperature
+
+        @property
+        def temperature_unit(self) -> str:
+            """Return the temperature unit (Home Assistant < 2026.11 fallback)."""
+            return self.native_temperature_unit
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature and/or hvac mode."""

@@ -332,7 +332,11 @@
                 "name": "Outdoor Temperature"
             },
             "filter_clean_alarm": {
-                "name": "Filter Clean Alarm"
+                "name": "Filter Clean Alarm",
+                "state": {
+                    "on": "[%key:common::state::on%]",
+                    "off": "[%key:common::state::off%]"
+                }
             },
             "filter_time": {
                 "name": "Filter Time"
@@ -341,10 +345,18 @@
                 "name": "Filter Alarm Time"
             },
             "auto_clean": {
-                "name": "Auto Clean"
+                "name": "Auto Clean",
+                "state": {
+                    "on": "[%key:common::state::on%]",
+                    "off": "[%key:common::state::off%]"
+                }
             },
             "purify": {
-                "name": "Purify"
+                "name": "Purify",
+                "state": {
+                    "on": "[%key:common::state::on%]",
+                    "off": "[%key:common::state::off%]"
+                }
             },
             "used_power": {
                 "name": "Electrical Consumption"

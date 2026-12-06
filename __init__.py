@@ -8,9 +8,13 @@ import probatio
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_NAME, Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import config_validation as cv, service
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    service,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.typing import ConfigType
@@ -24,10 +28,14 @@ from .const import (
     CONF_DEVICES,
     CONF_SUBDEVICE_ID,
     CONFIG_ENTRY_VERSION,
+    DEVICE_TYPE_INTESISBOX,
+    DEVICE_TYPE_MIM_H03,
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    MANUFACTURER_INTESIS,
+    MANUFACTURER_SAMSUNG,
     SERVICE_RELOAD,
     SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
@@ -162,9 +170,6 @@ async def _async_setup_single_device(
         controller,
         entry,
         device_info=device_info if has_devices_list else None,
-        parent_unique_id=entry.unique_id
-        if (has_devices_list and device_id != MAIN_DEVICE_ID)
-        else None,
     )
 
     try:
@@ -230,6 +235,65 @@ def _build_device_setup_tasks(
             )
         )
     return setup_tasks
+
+
+@callback
+def _async_register_gateway_device(
+    hass: HomeAssistant, entry: ClimateIPConfigEntry
+) -> str | None:
+    """Register the parent gateway device and return its registry ID."""
+    if not entry.unique_id:
+        return None
+
+    device_type = _get_config_value(entry, CONF_DEVICE_TYPE)
+    manufacturer = (
+        MANUFACTURER_INTESIS
+        if device_type == DEVICE_TYPE_INTESISBOX
+        else MANUFACTURER_SAMSUNG
+    )
+    raw_name = _get_config_value(entry, CONF_NAME)
+    name_str = raw_name.strip() if isinstance(raw_name, str) else ""
+    gateway_name = name_str or entry.title or entry.unique_id
+
+    mac = _get_config_value(entry, CONF_MAC)
+    connections: set[tuple[str, str]] = set()
+    if isinstance(mac, str) and (mac_str := mac.strip()):
+        try:
+            connections.add((dr.CONNECTION_NETWORK_MAC, dr.format_mac(mac_str)))
+        except ValueError, TypeError:
+            _LOGGER.debug(
+                "Malformed MAC address '%s' discarded from gateway device connections",
+                mac,
+            )
+
+    gateway_device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.unique_id)},
+        connections=connections,
+        manufacturer=manufacturer,
+        model="MIM-H03" if device_type == DEVICE_TYPE_MIM_H03 else None,
+        name=gateway_name,
+    )
+    return gateway_device.id
+
+
+@callback
+def _async_link_subdevices_to_gateway(
+    hass: HomeAssistant,
+    entry: ClimateIPConfigEntry,
+    coordinators: dict[str, SamsungClimateCoordinator],
+) -> None:
+    """Register the parent gateway device and link sub-device coordinators."""
+    sub_coordinators = [
+        coord for dev_id, coord in coordinators.items() if dev_id != MAIN_DEVICE_ID
+    ]
+    if not sub_coordinators:
+        return
+
+    gateway_device_id = _async_register_gateway_device(hass, entry)
+    if gateway_device_id:
+        for coord in sub_coordinators:
+            coord.set_via_device_id(gateway_device_id)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) -> bool:
@@ -330,6 +394,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) ->
             f"No coordinators could be set up for entry {entry.title}"
         )
 
+    if _get_config_value(entry, CONF_DEVICES):
+        _async_link_subdevices_to_gateway(hass, entry, coordinators)
+
     # 6. SUCCESS: Contract strictly fulfilled: runtime_data is ALWAYS a dict
     entry.runtime_data = coordinators
 
@@ -400,15 +467,18 @@ async def async_remove_config_entry_device(
     coordinators = getattr(entry, "runtime_data", None)
     if isinstance(coordinators, dict) and coordinators:
         active_identifiers: set[tuple[str, str]] = set()
+        active_device_ids: set[str] = set()
         if entry.unique_id:
             active_identifiers.add((DOMAIN, entry.unique_id))
         for coordinator in coordinators.values():
             if identifiers := coordinator.device_info.get("identifiers"):
                 active_identifiers.update(identifiers)
-            if via_device := coordinator.device_info.get("via_device"):
-                active_identifiers.add(via_device)
+            if via_device_id := coordinator.device_info.get("via_device_id"):
+                active_device_ids.add(via_device_id)
 
-        if device_entry.identifiers & active_identifiers:
+        if device_entry.id in active_device_ids or bool(
+            device_entry.identifiers & active_identifiers
+        ):
             _LOGGER.debug(
                 "Blocking removal of active device %s from config entry %s",
                 device_entry.id,
