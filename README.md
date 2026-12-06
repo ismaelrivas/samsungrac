@@ -2,7 +2,7 @@
 
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-Core%202026.x%20Ready-blue?style=for-the-badge&logo=home-assistant)
 ![Mutation Score](https://img.shields.io/badge/Mutation%20Score-100%25-brightgreen.svg)
-![Unit Tests](https://img.shields.io/badge/Unit%20Tests-847%20Passed-brightgreen?style=for-the-badge)
+![Unit Tests](https://img.shields.io/badge/Unit%20Tests-658%20Passed-brightgreen?style=for-the-badge)
 ![Quality Scale](https://img.shields.io/badge/Quality%20Scale-Gold%20Master-gold?style=for-the-badge)
 ![HACS](https://img.shields.io/badge/HACS-Custom%20Repository-orange?style=for-the-badge)
 
@@ -10,21 +10,18 @@ A highly resilient, mathematically verified, and asynchronously optimized custom
 
 ---
 
-## 🏆 Version History & Release Notes (v10.0.1b12)
+## 🏆 Version History & Release Notes (v10.0.2b1)
 
-This release integrates [PR #48](https://github.com/ismaelrivas/samsungrac/pull/48) (MIM-H03 multi-unit power-on + mode switching and vertical swing), [PR #42](https://github.com/ismaelrivas/samsungrac/pull/42) (legacy 2016 port-8888 TLS onboarding + raw fallback and shared `ConnectionRaw8888` availability tracking), and [#44](https://github.com/ismaelrivas/samsungrac/issues/44) (flat `/devices/0/wind` swing payloads), alongside `hass=None` template evaluation and `Accept-Encoding: identity` fixes in `requests`, mutable template cache isolation in `properties.py`, and shared `post_delay` handling across all connection engines—backed by **847 passed unit tests** (**97.74% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
+This release resolves critical Samsung port 2878 reconnection deadlocks and false offline triggers while completing Home Assistant Core 2026.10 lifecycle, flow, and Quality Scale upgrades—backed by **658 passed unit tests** (**97.77% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
 
 **Engineering Highlights:**
-* 🔀 **Multi-Unit `pure_network_state` & Optimistic Target Routing (`controller_yaml_polling.py`):** Selects the matching sub-device by `device_id` instead of reading or mutating `Devices[0]` (the MIM-H03 Wi-Fi kit) during polling and optimistic updates.
-* ⏱️ **Embedded Command `post_delay` Across All Engines (`connection.py`, `mim-h03_heatpump.yaml`):** Introduces shared `post_delay` parsing/delay helpers in `Connection` (`aiohttp`, `raw`, and `requests`/`tls_auto`), applying a 3 s settle delay after conditional power-on before sending `/mode`.
-* 🌬️ **MIM-H03 Vertical Swing & Clean YAML Docs:** Exposes `swing_mode` (`off` / `vertical`) via `PUT .../devices/__DEVICE_ID__/wind` and normalizes all comments in `mim-h03_heatpump.yaml` to English.
-* 🔐 **Legacy Port-8888 TLS Onboarding & Raw Fallback (`connection_aiohttp.py`):** Matches `build_8888_ssl_context()` to the runtime mTLS context (TLSv1, `DEFAULT_SSL_CIPHERS`, client `.pem`) and falls back to `Samsung8888Client` (`_async_test_8888_connection_raw`) during onboarding/reconfiguration when legacy firmwares send malformed HTTP headers.
-* 📡 **Shared Raw Availability Tracking (`connection_raw.py`):** Shares `RawSharedState` across `ConnectionRaw8888.create_updated()` copies and updates `_is_connected` on successful requests/close so the poller tolerates transient errors with cached state instead of dropping entities to `unavailable`.
-* 🌀 **Flat Port-8888 Swing Payloads (`samsungrac.yaml`):** Sends flat `{"direction": ...}` payloads (`Fix` / `All`) on `PUT /devices/0/wind` for `off` / `both` modes and maps both `All` and `Rotation` readbacks to `both` ([#44](https://github.com/ismaelrivas/samsungrac/issues/44)).
-* 🔗 **Legacy `requests` Fixes (`connection_request.py`):** Passes `hass=self._hass` in `ConnectionRequest.create_updated()` / `ConnectionRequestPrint.create_updated()`, propagates `set_controller_ref()` to `_embedded_command`, and defaults `Accept-Encoding: identity` in `ConnectionRequestBase.execute_internal()` (matching `connection_aiohttp.py`) to prevent MIM-H03 / port 8888 firmware drops.
-* 🛡️ **Template Cache Isolation (`properties.py`):** Deep-copies mutable parsed containers in `render_template()` and `GetJsonStatus.calculate_value_from_state()` so in-place state mutations cannot poison Home Assistant's global `_cached_parse_result` LRU cache across polls and reloads.
-* 🧪 **Verified Core 2026.10 Baseline:** **847 passed unit tests** (0 failed, 1 skipped) with **97.74% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
-* 🙏 **Acknowledgments:** Special thanks to **[@valdenny](https://github.com/valdenny)** (Daniele Valenti) for diagnosing live MIM-H03 hardware timing and `Devices[0]` behavior and contributing [PR #48](https://github.com/ismaelrivas/samsungrac/pull/48) (follow-up to [PR #30](https://github.com/ismaelrivas/samsungrac/pull/30)), and to **[@cyberMelo](https://github.com/cyberMelo)** for diagnosing and fixing legacy 2016 port-8888 TLS onboarding/raw fallback and `ConnectionRaw8888` shared availability state across live multi-unit hardware in [PR #42](https://github.com/ismaelrivas/samsungrac/pull/42).
+* 🔌 **Samsung 2878 Queue & Future Self-Healing (`samsung_2878.py`):** Drains `_cmd_queue` and fails pending futures in `_close_connection()` / `stop_listening()`, discards already-completed futures in `_process_command_queue()`, self-heals stale `_pending_future` entries in `_handle_message()` and `_connection_manager()`, cleans up futures on `TimeoutError`/`CancelledError`, and avoids duplicate concurrent `DeviceState` polls in `_on_connection_ready()`.
+* 🛡️ **Cancellation-Safe Socket Teardown (`samsung_2878.py`):** Stops swallowing `asyncio.CancelledError` in `_close_connection()`, ensures synchronous `writer.close()` in `finally:`, propagates outer cancellations across child task awaits, closes raw sockets on `BaseException` during `sock_connect()`, and cancels `_background_tasks` before `_manager_task` in `stop_listening()`.
+* 🔐 **Deferred SSL Persistence (`samsung_2878.py`):** Stages negotiated TLS parameters and persists `_ssl_config_2878` only after greeting validation and authentication succeed, while copying stored configs to keep `ConfigEntry.data` immutable.
+* 📶 **Tolerant ICMP Reachability (`helpers.py`):** Increases `async_check_network_reachability()` from `count=1` to `count=3` (`timeout=2.0`, `interval=0.2`) to tolerate brief 2.4 GHz Wi-Fi packet loss without false `AC Network is persistently offline` drops.
+* 🔄 **Core 2026.10 Lifecycle & Flows (`__init__.py`, `options_flow.py`, `config_flow_helpers.py`):** Migrates to `OptionsFlowWithReload` (eliminating destructive config entry reloads on runtime `entry.data` writes), adopts `AddConfigEntryEntitiesCallback`, registers `climate_ip.set_property` in `async_setup()`, guards active devices in `async_remove_config_entry_device()`, and enforces `_abort_if_unique_id_mismatch()` in `reauth` and `reconfigure`.
+* 🏷️ **Entity Metadata, Quality Scale & HACS Assets:** Declares `entity_category` and enum `options` across device YAML profiles, updates `quality_scale.yaml` and `services.yaml`/`icons.json`, and includes `brand/` PNGs in `.github/scripts/build_release_zip.py`.
+* 🧪 **Verified Core 2026.10 Baseline:** **658 passed unit tests** (0 failed) with **97.77% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
 
 ---
 
