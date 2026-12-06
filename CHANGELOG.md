@@ -1,5 +1,20 @@
 # Changelog
 
+## [10.0.2b2] - 2026-12-06
+
+### Home Assistant 2026.10 / 2026.11 Compatibility & Device Registry
+- **Parent Gateway Registration & `via_device_id` Migration (`__init__.py`, `coordinator.py`)**: Replaced deprecated `DeviceInfo(via_device=...)` with `via_device_id`, added `_async_register_gateway_device()`, `_async_link_subdevices_to_gateway()`, and `SamsungClimateCoordinator.set_via_device_id()`, and updated `async_remove_config_entry_device()` to protect active gateway `device_entry.id` entries alongside identifiers.
+- **Native Temperature Properties for HA 2026.11+ (`climate.py`)**: Migrated `ClimateIP` to `native_current_temperature`, `native_target_temperature`, and `native_temperature_unit` with automatic `< 2026.11` fallback properties.
+
+### Sensors, YAML Profiles, Polling & Logging Fixes
+- **Direct Sensor Property Read (`sensor.py`)**: Updated `ClimateIpSensor._update_state()` to read `self._property.value` directly.
+- **YAML Diagnostic Rounding & Lowercase Enum States (`samsung_2878.yaml`, `samsungrac.yaml`, `strings.json`, `translations/*.json`)**: Fixed Jinja2 operator precedence around `| round(...)` for `used_time` and `filter_used_time`, normalized `auto_clean`, `purify`, and `filter_clean_alarm` enum states/options to lowercase (`on`/`off`), and added localized `on`/`off` state translations.
+- **Poller Shutdown & Property Lookup Guard (`controller_yaml_polling.py`)**: Prevented `props_by_id` key collisions during pending-update matching, cleared `loader.connection` inside a `finally:` block on shutdown, and removed the redundant `asyncio.sleep(1.0)` teardown delay.
+- **Samsung 2878 Cold-Start & Offline Logging (`samsung_2878.py`)**: Logged initial connection establishment at `DEBUG` before first connect and aligned the persistent offline log level in `_force_unavailability_if_needed()` from `ERROR` to `WARNING`.
+
+### Quality Assurance
+- **Verified Test & Coverage Baseline**: **664 passed** unit tests (0 failed) with **97.80% total coverage** (**100%** on `config_flow.py` and `diagnostics.py`), passing all Home Assistant Core 2026.10 toolchain checks (`ruff`, `mypy`, `pylint`, `hassfest`, `translations`, `licenses`, and `prek`).
+
 ## [10.0.2b1] - 2026-12-06
 
 ### Samsung Port 2878 Connection Resilience & ICMP Hardening

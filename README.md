@@ -2,7 +2,7 @@
 
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-Core%202026.x%20Ready-blue?style=for-the-badge&logo=home-assistant)
 ![Mutation Score](https://img.shields.io/badge/Mutation%20Score-100%25-brightgreen.svg)
-![Unit Tests](https://img.shields.io/badge/Unit%20Tests-658%20Passed-brightgreen?style=for-the-badge)
+![Unit Tests](https://img.shields.io/badge/Unit%20Tests-664%20Passed-brightgreen?style=for-the-badge)
 ![Quality Scale](https://img.shields.io/badge/Quality%20Scale-Gold%20Master-gold?style=for-the-badge)
 ![HACS](https://img.shields.io/badge/HACS-Custom%20Repository-orange?style=for-the-badge)
 
@@ -10,18 +10,17 @@ A highly resilient, mathematically verified, and asynchronously optimized custom
 
 ---
 
-## 🏆 Version History & Release Notes (v10.0.2b1)
+## 🏆 Version History & Release Notes (v10.0.2b2)
 
-This release resolves critical Samsung port 2878 reconnection deadlocks and false offline triggers while completing Home Assistant Core 2026.10 lifecycle, flow, and Quality Scale upgrades—backed by **658 passed unit tests** (**97.77% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
+This release updates device registry gateway linking to `via_device_id` (eliminating HA 2027.8 deprecation warnings), adds Home Assistant 2026.11+ native temperature properties with `< 2026.11` fallback support, and refines YAML rounding, enum translations, poller teardown, and Samsung 2878 logging—backed by **664 passed unit tests** (**97.80% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
 
 **Engineering Highlights:**
-* 🔌 **Samsung 2878 Queue & Future Self-Healing (`samsung_2878.py`):** Drains `_cmd_queue` and fails pending futures in `_close_connection()` / `stop_listening()`, discards already-completed futures in `_process_command_queue()`, self-heals stale `_pending_future` entries in `_handle_message()` and `_connection_manager()`, cleans up futures on `TimeoutError`/`CancelledError`, and avoids duplicate concurrent `DeviceState` polls in `_on_connection_ready()`.
-* 🛡️ **Cancellation-Safe Socket Teardown (`samsung_2878.py`):** Stops swallowing `asyncio.CancelledError` in `_close_connection()`, ensures synchronous `writer.close()` in `finally:`, propagates outer cancellations across child task awaits, closes raw sockets on `BaseException` during `sock_connect()`, and cancels `_background_tasks` before `_manager_task` in `stop_listening()`.
-* 🔐 **Deferred SSL Persistence (`samsung_2878.py`):** Stages negotiated TLS parameters and persists `_ssl_config_2878` only after greeting validation and authentication succeed, while copying stored configs to keep `ConfigEntry.data` immutable.
-* 📶 **Tolerant ICMP Reachability (`helpers.py`):** Increases `async_check_network_reachability()` from `count=1` to `count=3` (`timeout=2.0`, `interval=0.2`) to tolerate brief 2.4 GHz Wi-Fi packet loss without false `AC Network is persistently offline` drops.
-* 🔄 **Core 2026.10 Lifecycle & Flows (`__init__.py`, `options_flow.py`, `config_flow_helpers.py`):** Migrates to `OptionsFlowWithReload` (eliminating destructive config entry reloads on runtime `entry.data` writes), adopts `AddConfigEntryEntitiesCallback`, registers `climate_ip.set_property` in `async_setup()`, guards active devices in `async_remove_config_entry_device()`, and enforces `_abort_if_unique_id_mismatch()` in `reauth` and `reconfigure`.
-* 🏷️ **Entity Metadata, Quality Scale & HACS Assets:** Declares `entity_category` and enum `options` across device YAML profiles, updates `quality_scale.yaml` and `services.yaml`/`icons.json`, and includes `brand/` PNGs in `.github/scripts/build_release_zip.py`.
-* 🧪 **Verified Core 2026.10 Baseline:** **658 passed unit tests** (0 failed) with **97.77% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
+* 🔗 **Gateway `via_device_id` Migration (`__init__.py`, `coordinator.py`):** Registers the parent gateway device via `_async_register_gateway_device()`, links sub-device coordinators via `_async_link_subdevices_to_gateway()` / `set_via_device_id()` instead of deprecated `via_device`, and guards active gateway `device_entry.id` entries in `async_remove_config_entry_device()`.
+* 🌡️ **HA 2026.11+ Native Temperature Properties (`climate.py`):** Migrates `ClimateIP` to `native_current_temperature`, `native_target_temperature`, and `native_temperature_unit` while keeping automatic `< 2026.11` compatibility fallbacks.
+* 📊 **Sensor Reads, YAML Rounding & Enum Translations (`sensor.py`, `samsung_2878.yaml`, `samsungrac.yaml`, `strings.json`, `translations/*.json`):** Reads `self._property.value` directly in `ClimateIpSensor`, fixes Jinja2 `| round(...)` precedence on usage-time diagnostics, and normalizes `auto_clean`, `purify`, and `filter_clean_alarm` enum states to localized lowercase `on`/`off`.
+* ⏱️ **Poller Shutdown & Property Lookup Guard (`controller_yaml_polling.py`):** Prevents `props_by_id` key collisions during pending-update matching, clears `loader.connection` in a `finally:` block, and removes the extra `asyncio.sleep(1.0)` shutdown delay.
+* 🪵 **Samsung 2878 Cold-Start & Offline Logging (`samsung_2878.py`):** Logs initial connection establishment at `DEBUG` prior to first connect and aligns persistent offline logging in `_force_unavailability_if_needed()` from `ERROR` to `WARNING`.
+* 🧪 **Verified Core 2026.10 Baseline:** **664 passed unit tests** (0 failed) with **97.80% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
 
 ---
 
