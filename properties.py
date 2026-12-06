@@ -42,6 +42,7 @@ from .const import (
     CONFIG_DEVICE_VALIDATION_TEMPLATE,
     CONFIG_ENTITY_CATEGORY,
     CONFIG_OPTIMISTIC_CASCADES,
+    CONFIG_OPTIONS,
     CONFIG_STATE_CLASS,
     CONFIG_STATE_NODE,
     CONFIG_TARGET_NODE,
@@ -278,6 +279,7 @@ class DeviceProperty:
         self._unit_of_measurement: str | None = None
         self._state_class: SensorStateClass | None = None
         self._entity_category: str | None = None
+        self._options: list[str] | None = None
         self._feature_flag: ClimateEntityFeature | None = None
         self._icon: str | None = None
         self._config: dict[str, Any] = {}
@@ -482,6 +484,11 @@ class DeviceProperty:
         """Return the state class."""
         return self._state_class
 
+    @property
+    def options(self) -> list[str] | None:
+        """Return allowed enum options for this property, if configured."""
+        return self._options
+
     def set_unit_of_measurement(self, unit: str) -> None:
         """Set the static unit of measurement, converting temperature aliases."""
         converted_unit = _normalize_unit(unit)
@@ -596,6 +603,9 @@ class DeviceProperty:
                 )
 
         self._icon = node.get("icon")
+        raw_options = node.get(CONFIG_OPTIONS)
+        if isinstance(raw_options, list):
+            self._options = [str(opt) for opt in raw_options]
 
         return True
 

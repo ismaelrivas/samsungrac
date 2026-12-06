@@ -25,6 +25,7 @@ device:
       validation_template: '{% if "AC_ADD_SPI" in device_state %}valid{% endif %}'
     beep:
       type: switch
+      entity_category: config
       values:
         'off': { value: 'Off' }
         'on': { value: 'On' }
@@ -208,6 +209,7 @@ device:
     used_time:
       type: number
       name: "Usage Time"
+      entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_USEDTIME | float(0)) / 60
       # Converts minutes to hours.
       status_template: '{{ (device_state.get("AC_ADD2_USEDTIME", 0) | float(0)) / 60 | round(2) }}'
@@ -220,6 +222,7 @@ device:
     filter_use_time:
       type: number
       name: "Filter Usage Time"
+      entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_FILTER_USE_TIME | float(0)) / 10
       status_template: '{{ (device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0)) / 10 | round(1) }}'
       # Home Assistant metadata
@@ -231,6 +234,7 @@ device:
     wifi_connection_status:
       type: string
       name: "Wifi Connection Status"
+      entity_category: diagnostic
       status_template: >-
         {% if device_state.get("AC_SG_WIFI") == "Connected" %}
         1
@@ -242,6 +246,7 @@ device:
     internet_connection_status:
       type: string
       name: "Internet connection status"
+      entity_category: diagnostic
       status_template: >
         {% if device_state.get("AC_SG_INTERNET") == "Connected" %}
         1
@@ -253,12 +258,14 @@ device:
     split_version:
       type: string
       name: "Split version"
+      entity_category: diagnostic
       status_template: "{{ device_state.AC_ADD2_PANEL_VERSION }}"
       validation_template: '{% if "AC_ADD2_PANEL_VERSION" in device_state %}valid{% endif %}'
 
     external_unit_version:
       type: string
       name: "External unit version"
+      entity_category: diagnostic
       status_template: "{{ device_state.AC_ADD2_OUT_VERSION }}"
       validation_template: '{% if "AC_ADD2_OUT_VERSION" in device_state %}valid{% endif %}'
 

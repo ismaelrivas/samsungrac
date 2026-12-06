@@ -2,19 +2,23 @@
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Final
+
+import probatio
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv, service
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import (
+    ATTR_PROPERTY_KEY,
+    ATTR_PROPERTY_VALUE,
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
     CONF_DEVICES,
@@ -24,6 +28,8 @@ from .const import (
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    SERVICE_RELOAD,
+    SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
 from .controller_yaml import YamlController
@@ -45,6 +51,11 @@ PLATFORMS: list[Platform] = [
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+SET_PROPERTY_SCHEMA: Final[dict[Any, Any]] = {
+    probatio.Required(ATTR_PROPERTY_KEY): cv.string,
+    probatio.Required(ATTR_PROPERTY_VALUE): object,
+}
+
 
 async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     """Set up the Climate IP component."""
@@ -55,7 +66,15 @@ async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
         for entry in hass.config_entries.async_entries(DOMAIN):
             await hass.config_entries.async_reload(entry.entry_id)
 
-    hass.services.async_register(DOMAIN, "reload", async_handle_reload)
+    hass.services.async_register(DOMAIN, SERVICE_RELOAD, async_handle_reload)
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_SET_PROPERTY,
+        entity_domain=Platform.CLIMATE,
+        schema=SET_PROPERTY_SCHEMA,
+        func="async_service_set_property",
+    )
     return True
 
 
@@ -86,15 +105,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) 
 
     hass.config_entries.async_update_entry(entry, version=CONFIG_ENTRY_VERSION)
     return True
-
-
-async def async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update."""
-    _LOGGER.debug(
-        "Configuration options updated, reloading climate_ip integration for entry %s",
-        entry.entry_id,
-    )
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def _async_safe_shutdown(target: Any) -> None:
@@ -325,9 +335,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) ->
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # Add listener for options changes.
-    entry.async_on_unload(entry.add_update_listener(async_update_listener))
-
     return True
 
 
@@ -389,9 +396,28 @@ async def async_unload_entry(hass: HomeAssistant, entry: ClimateIPConfigEntry) -
 async def async_remove_config_entry_device(
     _hass: HomeAssistant, entry: ClimateIPConfigEntry, device_entry: DeviceEntry
 ) -> bool:
-    """Remove a config entry from a device."""
+    """Allow removal of a device only if it is no longer active in this config entry."""
+    coordinators = getattr(entry, "runtime_data", None)
+    if isinstance(coordinators, dict) and coordinators:
+        active_identifiers: set[tuple[str, str]] = set()
+        if entry.unique_id:
+            active_identifiers.add((DOMAIN, entry.unique_id))
+        for coordinator in coordinators.values():
+            if identifiers := coordinator.device_info.get("identifiers"):
+                active_identifiers.update(identifiers)
+            if via_device := coordinator.device_info.get("via_device"):
+                active_identifiers.add(via_device)
+
+        if device_entry.identifiers & active_identifiers:
+            _LOGGER.debug(
+                "Blocking removal of active device %s from config entry %s",
+                device_entry.id,
+                entry.entry_id,
+            )
+            return False
+
     _LOGGER.debug(
-        "Removing device %s from config entry %s",
+        "Allowing removal of stale device %s from config entry %s",
         device_entry.id,
         entry.entry_id,
     )

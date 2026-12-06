@@ -1,5 +1,21 @@
 # Changelog
 
+## [10.0.2b1] - 2026-12-06
+
+### Samsung Port 2878 Connection Resilience & ICMP Hardening
+- **Command Queue & Pending Future Recovery (`samsung_2878.py`)**: Added `_fail_pending_commands()` invoked in both `_close_connection()` and `stop_listening()` to fail and drain `_pending_future` and queued `_cmd_queue` futures cleanly; updated `_process_command_queue()` to discard already-completed futures before assigning `_pending_future` or writing to the socket; added self-healing cleanup for completed `_pending_future` entries in `_handle_message()` and `_connection_manager()` (plus cancelling lingering `queue_task` across reconnects); ensured `async_execute()` and `_post_connect_status_request()` clean up both `future` and matching `_pending_future` on `TimeoutError`/`asyncio.CancelledError`; and eliminated duplicate concurrent `DeviceState` requests in `_on_connection_ready()`.
+- **Cancellation Propagation & Shutdown Safety (`samsung_2878.py`)**: Stopped swallowing `asyncio.CancelledError` in `_close_connection()`, added a `finally:` guard for synchronous `writer.close()` on cancellation, compared `Task.cancelling()` deltas when awaiting cancelled child tasks (`_read_task`, `_manager_task`, `queue_task`), closed the raw TCP socket on `BaseException` during `sock_connect()`, and cancelled `_background_tasks` before `_manager_task` in `stop_listening()`.
+- **Deferred SSL Config Persistence (`samsung_2878.py`)**: Staged negotiated TLS parameters in `_negotiated_ssl_config` and persisted `_ssl_config_2878` via `_commit_negotiated_ssl_config()` only after greeting validation and authentication succeed; copied stored `_ssl_config_2878` dictionaries in `update_configuration_from_hass()` to avoid mutating `ConfigEntry.data` in place.
+- **Tolerant ICMP Reachability Probe (`helpers.py`)**: Increased `async_check_network_reachability()` from `count=1` to `count=3` (`timeout=2.0`, `interval=0.2`) so transient 2.4 GHz Wi-Fi packet loss does not trigger premature `AC Network is persistently offline` unavailabilities.
+
+### Home Assistant Core 2026.10 Lifecycle, Flows & Entities
+- **No-Reload Runtime Updates & Typed Callbacks (`__init__.py`, `options_flow.py`, `climate.py`, `sensor.py`, `switch.py`, `binary_sensor.py`)**: Migrated `OptionsFlowHandler` to `OptionsFlowWithReload` and removed `async_update_listener` from `__init__.py` (eliminating destructive config entry reloads when persisting runtime `entry.data` such as `_ssl_config_2878` or refreshed tokens), and adopted `AddConfigEntryEntitiesCallback` across all entity platforms.
+- **Entity Action & Device/Flow Guards (`__init__.py`, `config_flow_helpers.py`, `services.yaml`, `icons.json`)**: Registered `climate_ip.set_property` in `async_setup()` with `probatio` schema validation and icon metadata, guarded active devices/gateways in `async_remove_config_entry_device()`, and enforced `_abort_if_unique_id_mismatch()` in `reauth` and `reconfigure` flows.
+- **Entity Categories, YAML Options & Release Packaging (`samsung_2878.yaml`, `samsungrac.yaml`, `mim-h03_heatpump.yaml`, `intesisbox.yaml`, `quality_scale.yaml`, `.github/scripts/build_release_zip.py`)**: Declared `entity_category` and enum `options` across device YAML profiles, updated `quality_scale.yaml` and typing/import hygiene, and excluded `demo_states.py`/`copias/` while including `brand/` PNG assets in the HACS distribution package.
+
+### Quality Assurance
+- **Verified Test & Coverage Baseline**: Consolidated canonical test suites (`test_config_flow_helpers.py`, `test_connection_aiohttp.py`, `test_connection_intesisbox.py`, `test_intesisbox_yaml.py`, `test_token_acquirer_yaml.py`) alongside new regression tests: **658 passed** unit tests (0 failed) with **97.77% total coverage** (**100%** on `config_flow.py` and `diagnostics.py`), passing all Home Assistant Core 2026.10 toolchain checks (`ruff`, `mypy`, `pylint`, `hassfest`, `translations`, `licenses`, and `prek`).
+
 ## [10.0.1b12] - 2026-11-23
 
 ### MIM-H03 Power-On Ordering, Vertical Swing & Legacy Engine Fixes

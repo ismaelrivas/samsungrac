@@ -5,6 +5,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.climate_ip.config_flow import ClimateIpConfigFlow
 from custom_components.climate_ip.const import (
@@ -13,7 +14,9 @@ from custom_components.climate_ip.const import (
     CONF_POLL_INTERVAL,
     DEVICE_TYPE_INTESISBOX,
     DEVICE_TYPE_TO_CONFIG_FILE,
+    DOMAIN,
 )
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_NAME, CONF_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
@@ -415,3 +418,86 @@ async def test_step_intesisbox_ascii_decode_non_ascii_bytes(
     mock_resolve.assert_awaited_once_with(
         ip_address="192.168.1.50", mac_address="001dc9a2c911"
     )
+
+
+async def test_step_intesisbox_reauth_match_and_mismatch(hass: HomeAssistant) -> None:
+    """Test IntesisBox reauth enforces _abort_if_unique_id_mismatch and updates on match."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="001DC9A2C911",
+        data={
+            CONF_DEVICE_TYPE: DEVICE_TYPE_INTESISBOX,
+            CONF_IP_ADDRESS: "192.168.1.50",
+            CONF_MAC: "001DC9A2C911",
+        },
+        title="IntesisBox (192.168.1.50)",
+    )
+    entry.add_to_hass(hass)
+    hass.config_entries.async_get_entry.return_value = entry
+    hass.config_entries.async_get_known_entry.return_value = entry
+
+    mock_reader = AsyncMock()
+    mock_reader.read.return_value = (
+        b"ID:IS-IR-WMP-1,00:1D:C9:A2:C9:11,192.168.1.50,1.9,-44\r\n"
+    )
+    mock_writer = MagicMock()
+    mock_writer.drain = AsyncMock()
+    mock_writer.wait_closed = AsyncMock()
+
+    # 1. Matching MAC updates and aborts with reauth_successful
+    flow = ClimateIpConfigFlow()
+    flow.hass = hass
+    flow.context = {
+        "source": SOURCE_REAUTH,
+        "entry_id": entry.entry_id,
+        "unique_id": entry.unique_id,
+    }
+    await flow.async_step_reauth(entry.data)
+    await flow.async_step_reauth_confirm({})
+
+    with (
+        patch("asyncio.open_connection", return_value=(mock_reader, mock_writer)),
+        patch.object(
+            flow,
+            "async_update_reload_and_abort",
+            return_value={
+                "type": FlowResultType.ABORT,
+                "reason": "reauth_successful",
+            },
+        ) as mock_update,
+    ):
+        res = await flow.async_step_intesisbox({CONF_IP_ADDRESS: "192.168.1.50"})
+
+    assert res["type"] == FlowResultType.ABORT
+    assert res["reason"] == "reauth_successful"
+    mock_update.assert_called_once()
+    assert mock_update.call_args.args[0] is entry
+    assert mock_update.call_args.kwargs["reason"] == "reauth_successful"
+
+    # 2. Mismatched MAC aborts with unique_id_mismatch
+    mock_reader_mismatch = AsyncMock()
+    mock_reader_mismatch.read.return_value = (
+        b"ID:IS-IR-WMP-1,AA:BB:CC:DD:EE:FF,192.168.1.51,1.9,-44\r\n"
+    )
+    flow_mismatch = ClimateIpConfigFlow()
+    flow_mismatch.hass = hass
+    flow_mismatch.context = {
+        "source": SOURCE_REAUTH,
+        "entry_id": entry.entry_id,
+        "unique_id": entry.unique_id,
+    }
+    await flow_mismatch.async_step_reauth(entry.data)
+    await flow_mismatch.async_step_reauth_confirm({})
+
+    with (
+        patch(
+            "asyncio.open_connection",
+            return_value=(mock_reader_mismatch, mock_writer),
+        ),
+        pytest.raises(AbortFlow) as exc_info,
+    ):
+        await flow_mismatch.async_step_intesisbox(
+            {CONF_IP_ADDRESS: "192.168.1.51", CONF_MAC: "AA:BB:CC:DD:EE:FF"}
+        )
+
+    assert exc_info.value.reason == "unique_id_mismatch"

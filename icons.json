@@ -91,5 +91,13 @@
         "default": "mdi:volume-high"
       }
     }
+  },
+  "services": {
+    "reload": {
+      "service": "mdi:reload"
+    },
+    "set_property": {
+      "service": "mdi:tune"
+    }
   }
 }

@@ -4,6 +4,7 @@ import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import probatio
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -20,20 +21,23 @@ from custom_components.climate_ip import (
     async_setup,
     async_setup_entry,
     async_unload_entry,
-    async_update_listener,
 )
 from custom_components.climate_ip.const import (
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
     CONF_DEVICES,
     CONF_NAME,
+    CONF_SSL_CONFIG_KEY,
     CONF_SUBDEVICE_ID,
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
     DOMAIN,
     MAIN_DEVICE_ID,
+    SERVICE_RELOAD,
+    SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
+from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -42,7 +46,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 
 async def test_async_setup_and_reload_service() -> None:
-    """Test async_setup registers reload service and reloads all domain entries."""
+    """Test async_setup registers reload and set_property actions."""
     hass = MagicMock(spec=HomeAssistant)
     hass.services = MagicMock()
     hass.config_entries = MagicMock()
@@ -56,12 +60,16 @@ async def test_async_setup_and_reload_service() -> None:
         assert result is True
         assert type(result) is bool
 
-        hass.services.async_register.assert_called_once()
-        reg_args, _ = hass.services.async_register.call_args
-        assert len(reg_args) == 3
-        assert reg_args[0] == DOMAIN
-        assert reg_args[1] == "reload"
-        handler = reg_args[2]
+        assert hass.services.async_register.call_count == 2
+        calls_by_name = {
+            c.args[1]: c for c in hass.services.async_register.call_args_list
+        }
+        assert set(calls_by_name) == {SERVICE_RELOAD, SERVICE_SET_PROPERTY}
+
+        reload_call = calls_by_name[SERVICE_RELOAD]
+        assert len(reload_call.args) == 3
+        assert reload_call.args[0] == DOMAIN
+        handler = reload_call.args[2]
         assert callable(handler)
 
         # Call the reload handler with active entries
@@ -83,6 +91,30 @@ async def test_async_setup_and_reload_service() -> None:
         await handler(call_obj)
         mock_clear.assert_called_once_with()
         hass.config_entries.async_reload.assert_not_awaited()
+
+        # Verify set_property entity service registration and compiled probatio schema
+        set_prop_call = calls_by_name[SERVICE_SET_PROPERTY]
+        assert set_prop_call.args[0] == DOMAIN
+        entity_wrapper = set_prop_call.args[2]
+        assert callable(entity_wrapper)
+        assert entity_wrapper.args[2] == "async_service_set_property"
+
+        compiled_schema = set_prop_call.args[3]
+        assert isinstance(compiled_schema, probatio.Schema)
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "beep", "value": "on"}
+        ) == {"entity_id": ["climate.test"], "key": "beep", "value": "on"}
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "temp", "value": 22}
+        ) == {"entity_id": ["climate.test"], "key": "temp", "value": 22}
+        assert compiled_schema(
+            {"entity_id": "climate.test", "key": "flag", "value": True}
+        ) == {"entity_id": ["climate.test"], "key": "flag", "value": True}
+
+        with pytest.raises(probatio.Invalid):
+            compiled_schema({"entity_id": "climate.test", "value": "on"})
+        with pytest.raises(probatio.Invalid):
+            compiled_schema({"entity_id": "climate.test", "key": "beep"})
 
 
 def test_get_config_value() -> None:
@@ -141,26 +173,57 @@ async def test_async_migrate_entry_future_version_rejected() -> None:
     hass.config_entries.async_update_entry.assert_not_called()
 
 
-async def test_async_update_listener() -> None:
-    """Verify options update triggers async_reload on config entry."""
+@pytest.mark.parametrize(
+    ("identifiers", "with_via_device", "entry_unique_id", "loaded", "expected"),
+    [
+        ({(DOMAIN, "gw_unit_stale")}, True, "gw_root", True, True),
+        ({(DOMAIN, "gw_unit_1")}, True, "gw_root", True, False),
+        ({(DOMAIN, "gw_root")}, True, None, True, False),
+        ({(DOMAIN, "entry_uid")}, False, "entry_uid", True, False),
+        ({("other_domain", "gw_unit_1")}, True, "gw_root", True, True),
+        ({(DOMAIN, "any_dev")}, True, "gw_root", False, True),
+    ],
+)
+async def test_async_remove_config_entry_device(
+    identifiers: set[tuple[str, str]],
+    with_via_device: bool,
+    entry_unique_id: str | None,
+    loaded: bool,
+    expected: bool,
+) -> None:
+    """Verify active devices/gateways are blocked and stale or unloaded devices allowed."""
     hass = MagicMock(spec=HomeAssistant)
-    hass.config_entries.async_reload = AsyncMock(return_value=True)
-    entry = MockConfigEntry(domain=DOMAIN, entry_id="test_reload_123")
+    entry = MockConfigEntry(
+        domain=DOMAIN, entry_id="entry_456", unique_id=entry_unique_id
+    )
+    if loaded:
+        coord = MagicMock()
+        dev_info: dict[str, object] = {"identifiers": {(DOMAIN, "gw_unit_1")}}
+        if with_via_device:
+            dev_info["via_device"] = (DOMAIN, "gw_root")
+        coord.device_info = dev_info
+        entry.runtime_data = {"1": coord}
 
-    await async_update_listener(hass, entry)
-    hass.config_entries.async_reload.assert_awaited_once_with("test_reload_123")
-
-
-async def test_async_remove_config_entry_device() -> None:
-    """Verify removing a child device from a config entry returns True."""
-    hass = MagicMock(spec=HomeAssistant)
-    entry = MockConfigEntry(domain=DOMAIN, entry_id="entry_456")
     device_entry = MagicMock(spec=DeviceEntry)
     device_entry.id = "dev_789"
+    device_entry.identifiers = identifiers
+
+    result = await async_remove_config_entry_device(hass, entry, device_entry)
+    assert result is expected
+    assert type(result) is bool
+
+
+async def test_async_remove_config_entry_device_empty_runtime_data() -> None:
+    """Verify device removal is allowed when runtime_data is empty."""
+    hass = MagicMock(spec=HomeAssistant)
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="entry_456", unique_id="gw_root")
+    entry.runtime_data = {}
+    device_entry = MagicMock(spec=DeviceEntry)
+    device_entry.id = "dev_789"
+    device_entry.identifiers = {(DOMAIN, "gw_root")}
 
     result = await async_remove_config_entry_device(hass, entry, device_entry)
     assert result is True
-    assert type(result) is bool
 
 
 async def test_async_safe_shutdown() -> None:
@@ -487,8 +550,8 @@ async def test_async_setup_entry_single_device_success() -> None:
         hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
             entry_reg, PLATFORMS
         )
-        entry_reg.add_update_listener.assert_called_once_with(async_update_listener)
-        entry_reg.async_on_unload.assert_called_once()
+        entry_reg.add_update_listener.assert_not_called()
+        entry_reg.async_on_unload.assert_not_called()
 
         devices_arg = mock_tasks.call_args[0][2]
         assert devices_arg == [
@@ -511,8 +574,6 @@ async def test_async_setup_entry_single_device_success() -> None:
             },
             title="ST Living Room",
         )
-        entry_st.async_on_unload = MagicMock()
-        entry_st.add_update_listener = MagicMock(return_value=MagicMock())
 
         result_st = await async_setup_entry(hass, entry_st)
         assert result_st is True
@@ -537,8 +598,6 @@ async def test_async_setup_entry_single_device_success() -> None:
             },
             title="ST Boiler",
         )
-        entry_dhw.async_on_unload = MagicMock()
-        entry_dhw.add_update_listener = MagicMock(return_value=MagicMock())
 
         result_dhw = await async_setup_entry(hass, entry_dhw)
         assert result_dhw is True
@@ -562,8 +621,6 @@ async def test_async_setup_entry_multi_device_success() -> None:
             ]
         },
     )
-    entry.async_on_unload = MagicMock()
-    entry.add_update_listener = MagicMock(return_value=MagicMock())
 
     coord1 = MagicMock()
     coord2 = MagicMock()
@@ -606,8 +663,6 @@ async def test_async_setup_entry_options_override() -> None:
             CONF_DEVICES: [{CONF_SUBDEVICE_ID: "opt_sub", CONF_NAME: "Opt Zone"}],
         },
     )
-    entry.async_on_unload = MagicMock()
-    entry.add_update_listener = MagicMock(return_value=MagicMock())
 
     coord = MagicMock()
     with (
@@ -837,3 +892,53 @@ async def test_async_unload_entry_platform_unload_failure_and_shutdown_exception
         assert result_err is True
         assert len(entry_err.runtime_data) == 0
         mock_clear.assert_called_once_with()
+
+
+async def test_ssl_config_update_does_not_reload_entry() -> None:
+    """Verify persisting _ssl_config_2878 updates entry.data without triggering entry reload."""
+    hass = MagicMock()
+    hass.data = {}
+    hass.config_entries = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
+    hass.config_entries.async_reload = AsyncMock(return_value=True)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ssl_no_reload_entry",
+        data={CONF_DEVICE_TYPE: "samsung_2878", CONF_NAME: "Samsung AC"},
+    )
+    entry.add_update_listener = MagicMock(return_value=MagicMock())
+
+    def _apply_update(target_entry, *, data=None, **_kwargs):
+        if data is not None:
+            object.__setattr__(target_entry, "data", dict(data))
+        return True
+
+    hass.config_entries.async_update_entry = MagicMock(side_effect=_apply_update)
+
+    ctrl = MagicMock()
+    ctrl.unique_id = "BC8CCD5B54F6"
+    ctrl.log_prefix = "[5B54F6]"
+    ctrl.poll = False
+    coord = SamsungClimateCoordinator(hass, ctrl, entry)
+
+    with (
+        patch("custom_components.climate_ip.async_get_clientsession"),
+        patch(
+            "custom_components.climate_ip._build_device_setup_tasks",
+            return_value=[AsyncMock(return_value=(MAIN_DEVICE_ID, coord))()],
+        ),
+    ):
+        assert await async_setup_entry(hass, entry) is True
+        entry.add_update_listener.assert_not_called()
+        assert not entry.update_listeners
+
+        new_ssl_cfg = {
+            "cert": "/path/ac14k_m.pem",
+            "cipher_name": "Cipher Suite D",
+            "verify_mode": 0,
+        }
+        coord._async_save_ssl_config(new_ssl_cfg)
+
+        assert entry.data[CONF_SSL_CONFIG_KEY] == new_ssl_cfg
+        hass.config_entries.async_reload.assert_not_awaited()

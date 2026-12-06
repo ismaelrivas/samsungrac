@@ -65,6 +65,7 @@ device:
       status_template: '{{ device_state.Operation.power }}'
     beep:
       type: switch
+      entity_category: config
       connection:
         params: { method: 'PUT', url: 'https://__CLIMATE_IP_HOST__:8888/devices/__DEVICE_ID__/mode' }
       values:

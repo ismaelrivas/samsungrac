@@ -9,7 +9,7 @@ from homeassistant import const
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import ClimateIPConfigEntry
 from .coordinator import SamsungClimateCoordinator
@@ -25,7 +25,7 @@ PARALLEL_UPDATES = 0
 async def async_setup_entry(
     _hass: HomeAssistant,
     entry: ClimateIPConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the sensor entities from a config entry."""
     coordinator_data = entry.runtime_data
@@ -66,6 +66,7 @@ async def async_setup_entry(
                     state_class=getattr(sensor_prop, "state_class", None),
                     entity_category=parsed_category,
                     icon=icon,
+                    options=getattr(sensor_prop, "options", None),
                 )
 
                 entities_to_add.append(

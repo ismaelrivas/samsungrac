@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Callable, Coroutine
+import contextlib
 from dataclasses import dataclass
 import logging
 import os
@@ -181,6 +182,7 @@ class ConnectionSamsung2878(Connection):
     _initial_connection_done = False  # To prevent double poll at startup
     _persistent_offline_err_logged = False
     _last_successful_config: dict[str, Any] | None = None
+    _negotiated_ssl_config: dict[str, Any] | None = None
     _last_icmp_diagnostic: dict[str, Any] | None = None
 
     def __init__(
@@ -275,21 +277,27 @@ class ConnectionSamsung2878(Connection):
 
     async def stop_listening(self) -> None:
         """Stop the connection manager and close the connection."""
-        if self._manager_task:
-            _LOGGER.info(
-                "%s Stopping connection manager", self.log_prefix
-            )  # pragma: no mutate
-            self._manager_task.cancel()
-            try:
-                await self._manager_task
-            except asyncio.CancelledError:
-                pass
-            self._manager_task = None
-        # Cancel all tracked background tasks
+        # Cancel all tracked background tasks first so none hold _close_lock or enqueue commands
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
         self._background_tasks.clear()
+        if manager_task := self._manager_task:
+            self._manager_task = None
+            _LOGGER.info(
+                "%s Stopping connection manager", self.log_prefix
+            )  # pragma: no mutate
+            current = asyncio.current_task()
+            cancelling_before = current.cancelling() if current else 0
+            manager_task.cancel()
+            try:
+                await manager_task
+            except asyncio.CancelledError:
+                if (
+                    current is not None and current.cancelling() > cancelling_before
+                ) or not manager_task.cancelled():
+                    raise
+        self._fail_pending_commands("Connection stopped")
         await self._close_connection()
 
     def update_configuration_from_hass(
@@ -325,7 +333,9 @@ class ConnectionSamsung2878(Connection):
         # Restore the last successful SSL config from ConfigEntry data across
         # restarts, else the preferred connection saved during pairing.
         if stored := self._config.get(KEY_SSL_CONFIG):
-            self._last_successful_config = stored
+            self._last_successful_config = (
+                stored.copy() if isinstance(stored, dict) else stored
+            )
             _LOGGER.debug(
                 "%s Restored last successful SSL config from ConfigEntry data in init: cert=%s, cipher=%s",
                 self.log_prefix,
@@ -431,9 +441,25 @@ class ConnectionSamsung2878(Connection):
         self.load_from_yaml(yaml_node, self)
         return self
 
+    def _fail_pending_commands(self, reason: str) -> None:
+        """Fail and clear any pending and queued command futures."""
+        if self._pending_future is not None:
+            if not self._pending_future.done():
+                self._pending_future.set_exception(CannotConnect(reason))
+            self._pending_future = None  # pragma: no mutate
+
+        while True:
+            try:
+                _, queued_future = self._cmd_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not queued_future.done():
+                queued_future.set_exception(CannotConnect(reason))
+
     async def _post_connect_status_request(self) -> None:
         """Queues a request for the full device status after a connection is established."""
         # Give the system a moment to be ready for a new command.
+        future: asyncio.Future[bool] | None = None
         try:
             await asyncio.sleep(1)
             _LOGGER.debug(
@@ -456,9 +482,17 @@ class ConnectionSamsung2878(Connection):
             _LOGGER.warning(
                 "%s Post-reconnection status request timed out", self.log_prefix
             )  # pragma: no mutate
+            if future is not None and not future.done():
+                future.cancel()
             # If the future that timed out is still the pending one, clear it to unblock the manager.
-            if self._pending_future and self._pending_future == future:
+            if self._pending_future is future:
                 self._pending_future = None  # pragma: no mutate
+        except asyncio.CancelledError:
+            if future is not None and not future.done():
+                future.cancel()
+            if self._pending_future is future:
+                self._pending_future = None  # pragma: no mutate
+            raise
         except Exception as e:
             _LOGGER.error(
                 "%s Failed to queue post-reconnection status request: %s",
@@ -477,51 +511,76 @@ class ConnectionSamsung2878(Connection):
         async with self._close_lock:
             # Check if already closed to avoid redundant work and logs
             if self._writer is None and self._read_task is None:
+                self._fail_pending_commands("Connection closed")
                 return
 
             self._is_ready.clear()
-
-            # Cancel pending read task to unblock manager
-            if self._read_task and not self._read_task.done():
-                _LOGGER.debug(
-                    "%s Cancelling pending read task", self.log_prefix
-                )  # pragma: no mutate
-                self._read_task.cancel()
-                try:
-                    await self._read_task
-                except asyncio.CancelledError:
-                    pass
+            read_task = self._read_task
+            writer = self._writer
             self._read_task = None  # pragma: no mutate
+            self._writer = None
+            self._reader = None
+            self._fail_pending_commands("Connection closed")
 
-            if self._writer:
-                _LOGGER.debug(
-                    "%s Closing connection", self.log_prefix
-                )  # pragma: no mutate
-                try:
-                    self._writer.close()
-                    try:
-                        async with asyncio.timeout(2.0):
-                            await self._writer.wait_closed()
-                    except TimeoutError:
-                        _LOGGER.warning(
-                            "%s Timeout waiting for connection close, forcing reset",
-                            self.log_prefix,
-                        )  # pragma: no mutate
-                except (
-                    ConnectionResetError,
-                    ssl.SSLError,
-                    asyncio.CancelledError,
-                    OSError,
-                ) as e:
+            writer_closed = False
+            try:
+                # Cancel pending read task to unblock manager
+                if read_task and not read_task.done():
                     _LOGGER.debug(
-                        "%s Ignoring error during connection close: %s",
-                        self.log_prefix,
-                        e,
+                        "%s Cancelling pending read task", self.log_prefix
                     )  # pragma: no mutate
-            self._writer = self._reader = None
+                    current = asyncio.current_task()
+                    cancelling_before = current.cancelling() if current else 0
+                    read_task.cancel()
+                    try:
+                        await read_task
+                    except asyncio.CancelledError:
+                        if (
+                            current is not None
+                            and current.cancelling() > cancelling_before
+                        ) or not read_task.cancelled():
+                            raise
+
+                if writer:
+                    _LOGGER.debug(
+                        "%s Closing connection", self.log_prefix
+                    )  # pragma: no mutate
+                    try:
+                        writer_closed = True
+                        writer.close()
+                        try:
+                            async with asyncio.timeout(2.0):
+                                await writer.wait_closed()
+                        except TimeoutError:
+                            _LOGGER.warning(
+                                "%s Timeout waiting for connection close, forcing reset",
+                                self.log_prefix,
+                            )  # pragma: no mutate
+                    except (ConnectionResetError, ssl.SSLError, OSError) as e:
+                        _LOGGER.debug(
+                            "%s Ignoring error during connection close: %s",
+                            self.log_prefix,
+                            e,
+                        )  # pragma: no mutate
+            finally:
+                if writer and not writer_closed:
+                    with contextlib.suppress(
+                        ConnectionResetError, ssl.SSLError, OSError
+                    ):
+                        writer.close()
+
+    def _commit_negotiated_ssl_config(self) -> None:
+        """Persist the negotiated SSL config after handshake and auth succeed."""
+        if self._negotiated_ssl_config is None:
+            return
+        self._last_successful_config = self._negotiated_ssl_config
+        self._negotiated_ssl_config = None
+        if self._controller and self._controller.on_ssl_config_updated:
+            self._controller.on_ssl_config_updated(self._last_successful_config)
 
     async def _establish_connection_and_handshake(self) -> bool:
         """Open the TLS link, validate the greeting and authenticate."""
+        self._negotiated_ssl_config = None
         await self._close_connection()
         if not await self._connect_ssl():
             return False
@@ -531,6 +590,7 @@ class ConnectionSamsung2878(Connection):
         await self._process_initial_message(initial_msg)
         if not await self._authenticate():
             return False  # Session collision: trigger retry logic
+        self._commit_negotiated_ssl_config()
         self._on_connection_ready()
         return True
 
@@ -610,7 +670,7 @@ class ConnectionSamsung2878(Connection):
                 await asyncio.get_running_loop().sock_connect(
                     sock, (self._cfg.host, self._cfg.port)
                 )
-        except Exception:
+        except BaseException:
             sock.close()
             raise
 
@@ -628,15 +688,12 @@ class ConnectionSamsung2878(Connection):
                 ssl_object.version(),
             )  # pragma: no mutate
 
-        # Memorize the successful configuration for future reconnections
-        self._last_successful_config = {
+        # Stage negotiated SSL config; commit only after greeting and auth succeed
+        self._negotiated_ssl_config = {
             KEY_CERT: cert_path,
             KEY_CIPHER_NAME: cipher_name,
             KEY_VERIFY_MODE: verify_mode,
         }
-        # Persist to ConfigEntry data so it survives HA restarts
-        if self._controller and self._controller.on_ssl_config_updated:
-            self._controller.on_ssl_config_updated(self._last_successful_config)
 
     async def _process_initial_message(self, initial_msg: str | None) -> None:
         """Apply state carried by the greeting and validate the handshake marker."""
@@ -732,14 +789,14 @@ class ConnectionSamsung2878(Connection):
 
         # Request a full status update only on reconnections, not on the very first connection.
         if self._initial_connection_done:
-            self._track_task(self._post_connect_status_request())
-            # Proactively refresh HA state after reconnection
             if self._controller and self._controller.request_refresh_callback:
                 _LOGGER.debug(
                     "%s Requesting immediate coordinator refresh after reconnection.",
                     self.log_prefix,
                 )  # pragma: no mutate
                 self._track_task(self._controller.request_refresh_callback())
+            else:
+                self._track_task(self._post_connect_status_request())
 
         self._initial_connection_done = True
 
@@ -886,6 +943,13 @@ class ConnectionSamsung2878(Connection):
     async def _process_command_queue(self, queue_task: asyncio.Task[Any]) -> None:
         """Process a command from the queue."""
         command, future = queue_task.result()
+        if future.done():
+            _LOGGER.debug(
+                "%s Discarding already completed command from queue: %s",
+                self.log_prefix,
+                mask_sensitive_data(command.strip().replace("\n", "")),
+            )  # pragma: no mutate
+            return
         self._pending_future = future
         # Store the command string on the future for debugging purposes.
         setattr(self._pending_future, ATTR_COMMAND_DEBUG, command)
@@ -955,20 +1019,23 @@ class ConnectionSamsung2878(Connection):
             and PROTOCOL_2878_DEVICE_CONTROL in xml_data
             and PROTOCOL_2878_STATUS_OK in xml_data
         )
-        if self._pending_future and not self._pending_future.done():
-            command_debug = getattr(self._pending_future, ATTR_COMMAND_DEBUG, "")
-            if (
-                is_response and PROTOCOL_2878_DEVICE_STATE in xml_data
-                if PROTOCOL_2878_DEVICE_STATE in command_debug
-                else is_control_okay or (is_response and parsed_data)
-            ):
-                _LOGGER.debug(
-                    "%s Response received (control okay: %s), resolving pending command future",
-                    self.log_prefix,
-                    is_control_okay,
-                )  # pragma: no mutate
-                self._pending_future.set_result(True)
+        if self._pending_future is not None:
+            if self._pending_future.done():
                 self._pending_future = None  # pragma: no mutate
+            else:
+                command_debug = getattr(self._pending_future, ATTR_COMMAND_DEBUG, "")
+                if (
+                    is_response and PROTOCOL_2878_DEVICE_STATE in xml_data
+                    if PROTOCOL_2878_DEVICE_STATE in command_debug
+                    else is_control_okay or (is_response and parsed_data)
+                ):
+                    _LOGGER.debug(
+                        "%s Response received (control okay: %s), resolving pending command future",
+                        self.log_prefix,
+                        is_control_okay,
+                    )  # pragma: no mutate
+                    self._pending_future.set_result(True)
+                    self._pending_future = None  # pragma: no mutate
 
         self._ensure_callback_linked()
         if parsed_data and (is_response or is_update) and self._update_callback:
@@ -1095,7 +1162,30 @@ class ConnectionSamsung2878(Connection):
     async def _connection_manager(self) -> None:
         buffer = b""  # pragma: no mutate
         self._read_task = None  # pragma: no mutate
-        queue_task = None  # pragma: no mutate
+        queue_task: asyncio.Task[Any] | None = None  # pragma: no mutate
+
+        async def _cancel_queue_task() -> None:
+            nonlocal queue_task
+            if not queue_task:
+                return
+            if queue_task.done():
+                if not queue_task.cancelled() and queue_task.exception() is None:
+                    _, stale_future = queue_task.result()
+                    if not stale_future.done():
+                        stale_future.set_exception(CannotConnect("Connection closed"))
+                queue_task = None
+                return
+            current = asyncio.current_task()
+            cancelling_before = current.cancelling() if current else 0
+            queue_task.cancel()
+            try:
+                await queue_task
+            except asyncio.CancelledError:
+                if (
+                    current is not None and current.cancelling() > cancelling_before
+                ) or not queue_task.cancelled():
+                    raise
+            queue_task = None
 
         # Add a small delay at startup to allow the initial poll to establish the first connection
         await asyncio.sleep(2)  # pragma: no mutate
@@ -1104,6 +1194,7 @@ class ConnectionSamsung2878(Connection):
             while True:
                 try:
                     if not self._writer or self._writer.is_closing():
+                        await _cancel_queue_task()
                         if not await self.handle_reconnection():
                             continue
 
@@ -1112,6 +1203,7 @@ class ConnectionSamsung2878(Connection):
                             "%s Reader object is missing, forcing reconnection.",
                             self.log_prefix,
                         )  # pragma: no mutate
+                        await _cancel_queue_task()
                         await self._close_connection()
                         await self.handle_reconnection()
                         continue
@@ -1121,6 +1213,9 @@ class ConnectionSamsung2878(Connection):
                         self._read_task = asyncio.create_task(self._reader.read(8192))
 
                     tasks: list[asyncio.Task[Any]] = [self._read_task]
+
+                    if self._pending_future is not None and self._pending_future.done():
+                        self._pending_future = None  # pragma: no mutate
 
                     # Ensure queue listener is running if we are ready for commands
                     if not queue_task and not self._pending_future:
@@ -1141,6 +1236,7 @@ class ConnectionSamsung2878(Connection):
                         read_buffer = await self._process_read_queue(buffer)
                         if read_buffer is None:  # Connection closed
                             buffer = b""  # pragma: no mutate
+                            await _cancel_queue_task()
                             # Yield to event loop to prevent starvation on rapid reconnect cycles
                             await asyncio.sleep(0.05)
                             continue
@@ -1157,6 +1253,7 @@ class ConnectionSamsung2878(Connection):
                         self._pending_future.set_exception(e)
                     self._pending_future = None  # pragma: no mutate
                     buffer = b""  # pragma: no mutate  # CRITICAL: clean state for next iteration
+                    await _cancel_queue_task()
                     await self._close_connection()
                     jitter = random.uniform(0, self._reconnect_delay * JITTER_RATIO)
                     await asyncio.sleep(self._reconnect_delay + jitter)
@@ -1271,10 +1368,12 @@ class ConnectionSamsung2878(Connection):
                     self.log_prefix,
                     mask_sensitive_data(command.strip().replace("\n", "")),
                 )  # pragma: no mutate
+                if not future.done():
+                    future.cancel()
 
                 # CRITICAL: If the command times out, we MUST clear the pending_future
                 # so the manager can accept new commands and not get stuck.
-                if self._pending_future and self._pending_future == future:
+                if self._pending_future is future:
                     _LOGGER.debug(
                         "%s Command timed out. Clearing pending future to unblock manager.",
                         self.log_prefix,
@@ -1290,6 +1389,12 @@ class ConnectionSamsung2878(Connection):
                 self._track_task(self._close_connection())
 
                 raise CannotConnect("Command timed out") from e
+            except asyncio.CancelledError:
+                if not future.done():
+                    future.cancel()
+                if self._pending_future is future:
+                    self._pending_future = None  # pragma: no mutate
+                raise
             except Exception as e:
                 _LOGGER.error(
                     "%s Command failed with exception: %s", self.log_prefix, e

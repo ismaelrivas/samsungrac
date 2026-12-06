@@ -1,16 +1,19 @@
 # pylint: disable=protected-access,redefined-outer-name,unused-import,reimported,wrong-import-order,missing-function-docstring
 """Tests for the ClimateIP sensor platform and entity."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
 from custom_components.climate_ip.entity import SamsungClimateEntity
-from custom_components.climate_ip.properties import UniqueIdProperty
+from custom_components.climate_ip.helpers import parse_entity_category
+from custom_components.climate_ip.properties import UniqueIdProperty, create_property
 from custom_components.climate_ip.sensor import ClimateIpSensor, async_setup_entry
-from homeassistant.components.sensor import SensorEntityDescription
-from homeassistant.const import STATE_UNKNOWN
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntityDescription
+from homeassistant.const import STATE_UNKNOWN, EntityCategory
 
 
 class DummyProperty:
@@ -27,6 +30,7 @@ class DummyProperty:
         state_class: str | None = None,
         category: str | None = None,
         value_is_string: bool = False,
+        options: list[str] | None = None,
     ) -> None:
         self.id = prop_id
         self._valid = is_valid
@@ -37,6 +41,7 @@ class DummyProperty:
         self.state_class = state_class
         self.entity_category = category
         self.value_is_string = value_is_string
+        self.options = options
 
     def is_valid(self, _state) -> bool:
         return self._valid
@@ -251,6 +256,7 @@ async def test_async_setup_entry_strict_mapping(
         icon="mdi:thermometer",
         unit="°C",
         state_class="measurement",
+        options=["On", "Off"],
     )
     mock_coord.controller.sensors = [prop]
     entry.runtime_data = {"dev_1": mock_coord}
@@ -272,6 +278,7 @@ async def test_async_setup_entry_strict_mapping(
         state_class="measurement",
         entity_category="parsed_diagnostic",
         icon="mdi:thermometer",
+        options=["On", "Off"],
     )
     mock_sensor_class.assert_called_once_with(mock_coord, "sentinel_desc", prop)
     async_add_entities.assert_called_once_with(["sentinel_sensor"])
@@ -309,6 +316,7 @@ async def test_async_setup_entry_fallback_icon(
         state_class=None,
         entity_category=None,
         icon="mdi:eye",
+        options=None,
     )
 
 
@@ -410,3 +418,181 @@ def test_samsung_climate_base_entity_properties() -> None:
     assert base_ent.has_entity_name is True
     assert base_ent.log_prefix == "[BASE_TEST]"
     assert base_ent.device_info == {"identifiers": {("climate_ip", "123")}}
+
+
+@pytest.mark.parametrize(
+    ("yaml_file", "section", "entity_key", "expected_raw", "expected_category"),
+    [
+        (
+            "intesisbox.yaml",
+            "sensors",
+            "error_status",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "intesisbox.yaml",
+            "sensors",
+            "error_code",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        ("intesisbox.yaml", "sensors", "vane_horizontal", None, None),
+        (
+            "mim-h03_heatpump.yaml",
+            "operations",
+            "beep",
+            "config",
+            EntityCategory.CONFIG,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "used_time",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "filter_use_time",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "wifi_connection_status",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "internet_connection_status",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "split_version",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsung_2878.yaml",
+            "sensors",
+            "external_unit_version",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        ("samsung_2878.yaml", "sensors", "outdoor_temperature", None, None),
+        ("samsung_2878.yaml", "sensors", "used_power", None, None),
+        ("samsung_2878.yaml", "sensors", "sleep_timer", None, None),
+        ("samsung_2878.yaml", "sensors", "auto_clean", None, None),
+        ("samsung_2878.yaml", "sensors", "purify", None, None),
+        (
+            "samsung_2878.yaml",
+            "switches",
+            "beep",
+            "config",
+            EntityCategory.CONFIG,
+        ),
+        ("samsung_2878.yaml", "switches", "auto_clean", None, None),
+        ("samsung_2878.yaml", "switches", "purify", None, None),
+        ("samsung_smartthings_hvac.yaml", "sensors", "power_meter", None, None),
+        ("samsung_smartthings_hvac.yaml", "sensors", "energy_meter", None, None),
+        (
+            "samsungrac.yaml",
+            "sensors",
+            "filter_clean_alarm",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsungrac.yaml",
+            "sensors",
+            "filter_time",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        (
+            "samsungrac.yaml",
+            "sensors",
+            "filter_alarm_time",
+            "diagnostic",
+            EntityCategory.DIAGNOSTIC,
+        ),
+        ("samsungrac.yaml", "sensors", "outdoor_temperature", None, None),
+        ("samsungrac.yaml", "sensors", "auto_clean", None, None),
+        ("samsungrac.yaml", "sensors", "purify", None, None),
+        (
+            "samsungrac.yaml",
+            "switches",
+            "beep",
+            "config",
+            EntityCategory.CONFIG,
+        ),
+        ("samsungrac.yaml", "switches", "auto_clean", None, None),
+        ("samsungrac.yaml", "switches", "purify", None, None),
+    ],
+)
+def test_yaml_profiles_entity_category(
+    yaml_file: str,
+    section: str,
+    entity_key: str,
+    expected_raw: str | None,
+    expected_category: EntityCategory | None,
+) -> None:
+    """Verify entity_category declarations across device YAML profiles."""
+    yaml_path = Path(__file__).resolve().parent.parent / yaml_file
+    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    entity_def = data["device"][section][entity_key]
+    raw_category = entity_def.get("entity_category")
+
+    assert raw_category == expected_raw
+
+    connection_base = MagicMock()
+    controller = MagicMock()
+    controller.hass = None
+    prop = create_property(entity_key, entity_def, connection_base, controller)
+
+    assert prop is not None
+    assert prop.entity_category == expected_raw
+    assert parse_entity_category(prop.entity_category) is expected_category
+
+
+def test_yaml_profiles_sensor_device_classes_valid() -> None:
+    """Verify all YAML sensor device_class and enum options values are valid for HA."""
+    base_dir = Path(__file__).resolve().parent.parent
+    connection_base = MagicMock()
+    controller = MagicMock()
+    controller.hass = None
+
+    yaml_files = (
+        "intesisbox.yaml",
+        "mim-h03_heatpump.yaml",
+        "samsung_2878.yaml",
+        "samsung_smartthings_dhw.yaml",
+        "samsung_smartthings_hvac.yaml",
+        "samsungrac.yaml",
+    )
+
+    for yaml_file in yaml_files:
+        data = yaml.safe_load((base_dir / yaml_file).read_text(encoding="utf-8"))
+        sensors = data.get("device", {}).get("sensors") or {}
+        for sensor_key, sensor_def in sensors.items():
+            prop = create_property(sensor_key, sensor_def, connection_base, controller)
+            assert prop is not None, f"{yaml_file}:{sensor_key} failed create_property"
+
+            if prop.device_class is not None:
+                parsed_dc = SensorDeviceClass(prop.device_class)
+                if parsed_dc == SensorDeviceClass.ENUM:
+                    assert isinstance(prop.options, list) and prop.options, (
+                        f"{yaml_file}:{sensor_key} enum sensor missing options"
+                    )
+
+            if yaml_file == "samsungrac.yaml" and sensor_key == "filter_clean_alarm":
+                assert prop.device_class == "enum"
+                assert prop.options == ["On", "Off"]

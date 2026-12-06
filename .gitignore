@@ -16,7 +16,7 @@ mutants/
 .cache/
 *.pkl
 *.json
-!archive/quarantine_manifest.json
+archive/
 *.log
 
 
@@ -29,3 +29,5 @@ climate_ip.zip
 GEMINI.md
 /scripts/
 /tools/
+demo_states.py
+tests/test_demo_states.py

@@ -32,7 +32,11 @@ rules:
   integration-owner: done
   log-when-unavailable: done
   parallel-updates: done
-  reauthentication-flow: done
+  reauthentication-flow:
+    status: done
+    comment: >
+      Implements async_step_reauth and async_step_reauth_confirm with
+      _abort_if_unique_id_mismatch() verification and async_update_reload_and_abort().
   test-coverage:
     status: done
     comment: >
@@ -58,7 +62,12 @@ rules:
   dynamic-devices:
     status: exempt
     comment: Multi-split AC indoor units are physically hardwired and static.
-  entity-category: done
+  entity-category:
+    status: done
+    comment: >
+      Diagnostic sensors (connectivity, error codes, firmware versions, filter and
+      runtime counters) and configuration switches (beep) declare entity_category
+      in binary_sensor.py and device YAML profiles.
   entity-device-class: done
   entity-disabled-by-default:
     status: exempt
@@ -68,13 +77,18 @@ rules:
   entity-translations: done
   exception-translations: done
   icon-translations: done
-  reconfiguration-flow: done
+  reconfiguration-flow:
+    status: done
+    comment: >
+      Implements async_step_reconfigure and async_step_reconfigure_confirm with
+      _abort_if_unique_id_mismatch() verification and async_update_reload_and_abort().
   repair-issues: done
   stale-devices:
     status: done
     comment: >
-      Each config entry represents a single physical device or gateway;
-      stale devices are automatically removed upon config entry removal.
+      Implements async_remove_config_entry_device to block removal of active
+      devices and parent gateways while allowing removal of stale devices no
+      longer present in entry.runtime_data.
 
   # ======================== PLATINUM ========================
   async-dependency:
@@ -83,4 +97,10 @@ rules:
       Synchronous requests engine is retained strictly for backward compatibility
       with legacy Samsung AC hardware requiring custom TLS 1.0/1.1 ciphers.
   inject-websession: done
-  strict-typing: todo
+  strict-typing:
+    status: exempt
+    comment: >
+      All integration modules pass mypy --strict under Home Assistant Core
+      mypy.ini, but icmplib (lacking PEP 561 py.typed) is intentionally
+      retained over TCP probes to prevent Wi-Fi reboot loops on memory-limited
+      AC hardware; integration permanently targets gold.

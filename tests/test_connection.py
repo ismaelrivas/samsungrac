@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import inspect
 import logging
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -639,7 +640,8 @@ def test_all_registered_connections_match_type(conn_cls, matching_type, unmatche
 
 async def test_connection_post_delay_helpers():
     """Test post_delay property, parsing edge cases, and async/sync wait helpers."""
-    conn = Connection({}, _LOGGER)
+    mock_logger = MagicMock()
+    conn = Connection({}, mock_logger)
     assert conn.post_delay == 0.0
     conn.post_delay = 2
     assert conn.post_delay == 2.0
@@ -651,11 +653,18 @@ async def test_connection_post_delay_helpers():
     assert Connection._parse_post_delay({"post_delay": True}) == 0.0
     assert Connection._parse_post_delay({"post_delay": "invalid"}) == 0.0
     assert Connection._parse_post_delay({"post_delay": -1}) == 0.0
+    assert math.copysign(1.0, Connection._parse_post_delay({"post_delay": -0.0})) == 1.0
     assert Connection._parse_post_delay({"post_delay": "2.5"}) == 2.5
 
     # _resolve_post_delay ignores bool / MagicMock / <=0
     assert Connection._resolve_post_delay(SimpleNamespace(post_delay=True)) == 0.0
     assert Connection._resolve_post_delay(MagicMock()) == 0.0
+    assert (
+        math.copysign(
+            1.0, Connection._resolve_post_delay(SimpleNamespace(post_delay=-0.0))
+        )
+        == 1.0
+    )
     assert Connection._resolve_post_delay(SimpleNamespace(post_delay=1.5)) == 1.5
 
     # _async_wait_embedded_post_delay awaits only for positive numeric delay
@@ -665,10 +674,19 @@ async def test_connection_post_delay_helpers():
     ) as mock_async_sleep:
         await conn._async_wait_embedded_post_delay(SimpleNamespace(post_delay=0.0))
         mock_async_sleep.assert_not_awaited()
+        mock_logger.debug.assert_not_called()
         await conn._async_wait_embedded_post_delay(SimpleNamespace(post_delay=3.0))
         mock_async_sleep.assert_awaited_once_with(3.0)
+        mock_logger.debug.assert_called_once_with(
+            "%s [async_execute] Waiting %.1fs after embedded command",
+            "",
+            3.0,
+        )
+        await Connection({}, logger=None)._async_wait_embedded_post_delay(
+            SimpleNamespace(post_delay=1.0)
+        )
 
-    # _execute_embedded_sync handles None, condition skip, and sleep when executed
+    # _execute_embedded_sync handles None, condition skip, zero delay, and sleep when executed
     conn._execute_embedded_sync(None, None, None, {})
 
     embedded_skip = MagicMock()
@@ -679,6 +697,7 @@ async def test_connection_post_delay_helpers():
     embedded_skip.execute.assert_not_called()
     mock_sync_sleep.assert_not_called()
 
+    mock_logger.debug.reset_mock()
     embedded_run = MagicMock()
     embedded_run.post_delay = 3.0
     embedded_run.check_execute_condition.return_value = True
@@ -686,3 +705,19 @@ async def test_connection_post_delay_helpers():
         conn._execute_embedded_sync(embedded_run, None, "val", {"k": 1}, "dev1")
     embedded_run.execute.assert_called_once_with(None, "val", {"k": 1}, "dev1")
     mock_sync_sleep.assert_called_once_with(3.0)
+    assert [c.args for c in mock_logger.debug.call_args_list] == [
+        ("%s Executing embedded command", ""),
+        ("%s [execute] Waiting %.1fs after embedded command", "", 3.0),
+    ]
+
+    embedded_zero = MagicMock()
+    embedded_zero.post_delay = 0.0
+    embedded_zero.check_execute_condition.return_value = False
+    with patch("custom_components.climate_ip.connection.time.sleep") as mock_sync_sleep:
+        conn._execute_embedded_sync(embedded_zero, None, "v0", {"k": 0}, None)
+        Connection({}, logger=None)._execute_embedded_sync(
+            embedded_zero, None, "v0", {"k": 0}, None
+        )
+    assert embedded_zero.execute.call_count == 2
+    embedded_zero.execute.assert_any_call(None, "v0", {"k": 0}, None)
+    mock_sync_sleep.assert_not_called()

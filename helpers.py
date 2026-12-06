@@ -153,6 +153,8 @@ def tolerant_header_parsing() -> Generator[None]:
     from urllib3.exceptions import HeaderParsingError  # noqa: PLC0415
     import urllib3.util.response as response_util  # noqa: PLC0415 # pylint: disable=import-outside-toplevel
 
+    conn_mod: Any = connection_mod
+
     def _tolerant_assert(headers: Any) -> None:
         try:
             if _HEADER_PATCH_ORIGINAL_RESPONSE:
@@ -194,12 +196,12 @@ def tolerant_header_parsing() -> Generator[None]:
     with _header_patch_lock:
         if _HEADER_PATCH_REFCOUNT == 0:
             _HEADER_PATCH_ORIGINAL_RESPONSE = response_util.assert_header_parsing
-            _HEADER_PATCH_ORIGINAL_CONNECTION = connection_mod.assert_header_parsing
+            _HEADER_PATCH_ORIGINAL_CONNECTION = conn_mod.assert_header_parsing
             _HEADER_PATCH_ORIGINAL_PARSE_HEADERS = (
                 http.client.parse_headers
             )  # pragma: no mutate
             response_util.assert_header_parsing = _tolerant_assert
-            connection_mod.assert_header_parsing = _tolerant_assert
+            conn_mod.assert_header_parsing = _tolerant_assert
             http.client.parse_headers = _patched_parse_headers
         _HEADER_PATCH_REFCOUNT += 1
     try:
@@ -211,7 +213,7 @@ def tolerant_header_parsing() -> Generator[None]:
                 response_util.assert_header_parsing = (
                     _HEADER_PATCH_ORIGINAL_RESPONSE  # pragma: no mutate
                 )
-                connection_mod.assert_header_parsing = (
+                conn_mod.assert_header_parsing = (
                     _HEADER_PATCH_ORIGINAL_CONNECTION  # pragma: no mutate
                 )
                 http.client.parse_headers = (
@@ -605,7 +607,7 @@ async def async_check_network_reachability(
     try:
         host_obj = await async_ping(  # pragma: no mutate
             address=clean_host,
-            count=1,
+            count=3,
             timeout=2.0,
             interval=0.2,
             privileged=use_privileged,  # pragma: no mutate

@@ -20,9 +20,10 @@ from custom_components.climate_ip.const import (
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
 )
+from homeassistant.config_entries import SOURCE_RECONFIGURE, OptionsFlowWithReload
 from homeassistant.const import CONF_DEVICE_ID, CONF_IP_ADDRESS, CONF_MAC, CONF_TOKEN
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 
 
 @pytest.mark.asyncio
@@ -281,17 +282,18 @@ async def test_reconfigure_unique_id_mismatch(hass: HomeAssistant) -> None:
     mock_entry.data = {CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878}
     mock_entry.unique_id = "112233445566"
     flow.flow_data = {CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878}
+    flow.context = {"source": SOURCE_RECONFIGURE, "entry_id": "test_entry"}
 
     with (
         patch.object(flow, "_get_reconfigure_entry", return_value=mock_entry),
         patch.object(flow, "_async_resolve_mac_and_set_unique_id", return_value=None),
+        pytest.raises(AbortFlow) as exc_info,
     ):
-        result = await flow.async_step_reconfigure_confirm(
+        await flow.async_step_reconfigure_confirm(
             user_input={CONF_IP_ADDRESS: "192.168.1.100", CONF_MAC: "AABBCCDDEEFF"}
         )
 
-    assert result["type"] == FlowResultType.ABORT
-    assert result["reason"] == "unique_id_mismatch"
+    assert exc_info.value.reason == "unique_id_mismatch"
 
 
 @pytest.mark.asyncio
@@ -493,6 +495,8 @@ async def test_config_flow_async_get_options_flow() -> None:
     options_flow = ClimateIpConfigFlow.async_get_options_flow(mock_entry)
 
     assert isinstance(options_flow, OptionsFlowHandler)
+    assert isinstance(options_flow, OptionsFlowWithReload)
+    assert options_flow.automatic_reload is True
     assert options_flow._config_entry is None
 
 

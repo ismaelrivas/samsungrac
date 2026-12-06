@@ -11,6 +11,7 @@ import ssl  # noqa: F401
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
     SOURCE_RECONFIGURE,
     ConfigEntry,
     ConfigFlowResult,
@@ -168,6 +169,25 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                 self._abort_if_unique_id_configured()
 
         return None
+
+    async def _async_abort_if_unique_id_mismatch_for_entry(
+        self, target_entry: ConfigEntry, candidate_unique_id: str
+    ) -> None:
+        """Align legacy MAC formatting and enforce Core _abort_if_unique_id_mismatch."""
+        if self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE):
+            return
+
+        existing_uid = target_entry.unique_id
+        if not isinstance(existing_uid, str) or not existing_uid:
+            return
+
+        norm_candidate = candidate_unique_id.replace(":", "").upper()
+        norm_existing = existing_uid.replace(":", "").upper()
+        uid_to_set = (
+            existing_uid if norm_candidate == norm_existing else candidate_unique_id
+        )
+        await self.async_set_unique_id(uid_to_set, raise_on_progress=False)
+        self._abort_if_unique_id_mismatch()
 
     async def _async_validate_cert_path(self, user_cert_path: str | None) -> bool:
         """Validate if the certificate file exists on disk."""
@@ -451,6 +471,15 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                     errors=errors,
                 )
 
+            if (
+                self.reauth_entry is not None
+                and step_id != "mim_h03"
+                and self.flow_data.get(CONF_MAC)
+            ):
+                await self._async_abort_if_unique_id_mismatch_for_entry(
+                    self.reauth_entry, str(self.flow_data[CONF_MAC])
+                )
+
             # 2. Validation of poll interval
             self._extract_and_validate_poll_interval(
                 user_input, errors, store_when_empty=True
@@ -529,7 +558,12 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             )
             if error_reason is not None:
                 errors["base"] = error_reason
-            else:
+            elif self.reauth_entry is not None:
+                await self._async_abort_if_unique_id_mismatch_for_entry(
+                    self.reauth_entry,
+                    str(self.flow_data.get(CONF_MAC) or mac_val or ""),
+                )
+            elif getattr(self, "source", None) != SOURCE_RECONFIGURE:
                 self._abort_if_unique_id_configured()
 
         if not errors:
@@ -543,6 +577,12 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                     CONF_MAC, mac_val or "intesisbox"
                 )  # pragma: no mutate
             )
+            if self.reauth_entry is not None:
+                return self.async_update_reload_and_abort(
+                    self.reauth_entry,
+                    data=self.flow_data,
+                    reason="reauth_successful",
+                )
             return self.async_create_entry(
                 title=f"IntesisBox ({ip_addr})",
                 data=self.flow_data,
@@ -959,6 +999,9 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
         transient_keys = (CONF_DISCOVERED_DEVICES, CONF_SELECTED_DEVICES)
 
         if self.reauth_entry is not None:
+            await self._async_abort_if_unique_id_mismatch_for_entry(
+                self.reauth_entry, final_unique_id
+            )
             _LOGGER.debug(
                 "Re-auth successful. Updating config entry"
             )  # pragma: no mutate
@@ -974,6 +1017,9 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             _LOGGER.debug('Reconfigure successful via pairing flow. Updating config entry')  # pragma: no mutate
             # fmt: on
             reconfigure_entry = self._get_reconfigure_entry()
+            await self._async_abort_if_unique_id_mismatch_for_entry(
+                reconfigure_entry, final_unique_id
+            )
             entry_data = {
                 k: v for k, v in self.flow_data.items() if k not in transient_keys
             }
@@ -1025,16 +1071,10 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                 )
 
             current_mac = self.flow_data.get(CONF_MAC)
-            if current_mac and reconfigure_entry.unique_id:
-                safe_mac = str(current_mac).replace(":", "").upper()
-                safe_uid = str(reconfigure_entry.unique_id).replace(":", "").upper()
-                if safe_mac != safe_uid:
-                    _LOGGER.error(
-                        "Reconfigure failed: Device MAC %s does not match existing unique_id %s",
-                        safe_mac,
-                        safe_uid,
-                    )
-                    return self.async_abort(reason="unique_id_mismatch")
+            if current_mac:
+                await self._async_abort_if_unique_id_mismatch_for_entry(
+                    reconfigure_entry, str(current_mac)
+                )
 
         cert_value = str(self.flow_data.get(CONF_CERT) or "")
         if not cert_value:

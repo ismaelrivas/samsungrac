@@ -242,7 +242,7 @@ async def test_step_reauth_rest_api(hass: HomeAssistant) -> None:
     """Test the reauthentication flow updating the entry correctly."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        unique_id="11:22:33:44:55:66",
+        unique_id="my_hvac_1",
         data={
             CONF_DEVICE_TYPE: DEVICE_TYPE_SMARTTHINGS_HVAC,
             CONF_IP_ADDRESS: "api.smartthings.com",
@@ -254,6 +254,7 @@ async def test_step_reauth_rest_api(hass: HomeAssistant) -> None:
     )
     entry.add_to_hass(hass)
     hass.config_entries.async_get_entry.return_value = entry
+    hass.config_entries.async_get_known_entry.return_value = entry
 
     flow = ClimateIpConfigFlow()
     flow.hass = hass
@@ -318,6 +319,7 @@ async def test_reauth_failure_handling(hass: HomeAssistant) -> None:
         },
     )
     hass.config_entries.async_get_entry.return_value = entry
+    hass.config_entries.async_get_known_entry.return_value = entry
     flow = ClimateIpConfigFlow()
     flow.hass = hass
     flow.DEBUG_ME = True
@@ -366,6 +368,7 @@ async def test_step_reauth_8888_acquisition_failure(hass: HomeAssistant) -> None
         },
     )
     hass.config_entries.async_get_entry.return_value = entry
+    hass.config_entries.async_get_known_entry.return_value = entry
     flow = ClimateIpConfigFlow()
     flow.hass = hass
     flow.DEBUG_ME = True
