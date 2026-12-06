@@ -27,6 +27,7 @@ from custom_components.climate_ip.const import (
     CONF_DEVICE_TYPE,
     CONF_DEVICES,
     CONF_NAME,
+    CONF_SSL_CONFIG_KEY,
     CONF_SUBDEVICE_ID,
     DEVICE_TYPE_SMARTTHINGS_DHW,
     DEVICE_TYPE_SMARTTHINGS_HVAC,
@@ -36,6 +37,7 @@ from custom_components.climate_ip.const import (
     SERVICE_SET_PROPERTY,
     WIFI_KIT_MGMT_ID,
 )
+from custom_components.climate_ip.coordinator import SamsungClimateCoordinator
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -890,3 +892,53 @@ async def test_async_unload_entry_platform_unload_failure_and_shutdown_exception
         assert result_err is True
         assert len(entry_err.runtime_data) == 0
         mock_clear.assert_called_once_with()
+
+
+async def test_ssl_config_update_does_not_reload_entry() -> None:
+    """Verify persisting _ssl_config_2878 updates entry.data without triggering entry reload."""
+    hass = MagicMock()
+    hass.data = {}
+    hass.config_entries = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
+    hass.config_entries.async_reload = AsyncMock(return_value=True)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="ssl_no_reload_entry",
+        data={CONF_DEVICE_TYPE: "samsung_2878", CONF_NAME: "Samsung AC"},
+    )
+    entry.add_update_listener = MagicMock(return_value=MagicMock())
+
+    def _apply_update(target_entry, *, data=None, **_kwargs):
+        if data is not None:
+            object.__setattr__(target_entry, "data", dict(data))
+        return True
+
+    hass.config_entries.async_update_entry = MagicMock(side_effect=_apply_update)
+
+    ctrl = MagicMock()
+    ctrl.unique_id = "BC8CCD5B54F6"
+    ctrl.log_prefix = "[5B54F6]"
+    ctrl.poll = False
+    coord = SamsungClimateCoordinator(hass, ctrl, entry)
+
+    with (
+        patch("custom_components.climate_ip.async_get_clientsession"),
+        patch(
+            "custom_components.climate_ip._build_device_setup_tasks",
+            return_value=[AsyncMock(return_value=(MAIN_DEVICE_ID, coord))()],
+        ),
+    ):
+        assert await async_setup_entry(hass, entry) is True
+        entry.add_update_listener.assert_not_called()
+        assert not entry.update_listeners
+
+        new_ssl_cfg = {
+            "cert": "/path/ac14k_m.pem",
+            "cipher_name": "Cipher Suite D",
+            "verify_mode": 0,
+        }
+        coord._async_save_ssl_config(new_ssl_cfg)
+
+        assert entry.data[CONF_SSL_CONFIG_KEY] == new_ssl_cfg
+        hass.config_entries.async_reload.assert_not_awaited()

@@ -627,7 +627,7 @@ async def test_async_check_network_reachability() -> None:
         assert await async_check_network_reachability("192.168.1.100") is True
         assert mock_ping.call_args.kwargs == {
             "address": "192.168.1.100",
-            "count": 1,
+            "count": 3,
             "timeout": 2.0,
             "interval": 0.2,
             "privileged": False,

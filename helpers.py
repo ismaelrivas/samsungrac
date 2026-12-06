@@ -607,7 +607,7 @@ async def async_check_network_reachability(
     try:
         host_obj = await async_ping(  # pragma: no mutate
             address=clean_host,
-            count=1,
+            count=3,
             timeout=2.0,
             interval=0.2,
             privileged=use_privileged,  # pragma: no mutate

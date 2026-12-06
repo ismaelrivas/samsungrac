@@ -1064,7 +1064,7 @@ async def test_establish_connection_initial_and_ssl_cache(
         assert connection._last_successful_config == expected_ssl_cfg
         mock_ctrl.on_ssl_config_updated.assert_called_once_with(expected_ssl_cfg)
 
-        # 2nd connection (reconnection): hits SSL context cache & schedules post-connect refresh
+        # 2nd connection (reconnection): hits SSL context cache & schedules coordinator refresh only
         connection._is_ready.clear()
         mock_read.side_effect = [f"{PROTOCOL_2878_DRC}\n", 'Status="Okay"']
         tracked: list[Any] = []
@@ -1077,14 +1077,17 @@ async def test_establish_connection_initial_and_ssl_cache(
         with patch.object(connection, "_track_task", side_effect=_capture_task):
             assert await connection._establish_connection_and_handshake() is True
         assert mock_ssl_ctx.await_count == 1  # Cached!
-        assert len(tracked) == 2
+        assert len(tracked) == 1
+        mock_ctrl.request_refresh_callback.assert_called_once()
+        mock_post_status.assert_not_called()
 
-        # Reconnection ready without a controller skips coordinator refresh safely
+        # Reconnection ready without a controller falls back to _post_connect_status_request
         tracked.clear()
         connection._controller = None
         with patch.object(connection, "_track_task", side_effect=_capture_task):
             connection._on_connection_ready()
         assert len(tracked) == 1
+        mock_post_status.assert_called_once()
 
 
 async def test_establish_connection_socket_and_cipher_fallback(
@@ -2039,3 +2042,346 @@ async def test_async_execute_complete(
         await asyncio.wait_for(
             connection.async_execute(None, None, "<Test/>", None), timeout=0.05
         )
+
+
+# ============================================================================
+# REGRESSION TESTS: QUEUE/FUTURE POISONING, CANCEL PROPAGATION & SSL DEFERRAL
+# ============================================================================
+
+
+async def test_close_connection_fails_pending_and_queued_futures(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify _close_connection fails active and queued futures while skipping done ones."""
+    # 1. Active connection with pending future + queued pending + queued cancelled
+    connection._writer = _make_safe_writer()
+    connection._reader = MagicMock()
+    pending_fut: asyncio.Future[bool] = asyncio.Future()
+    queued_pending: asyncio.Future[bool] = asyncio.Future()
+    queued_done: asyncio.Future[bool] = asyncio.Future()
+    queued_done.cancel()
+
+    connection._pending_future = pending_fut
+    await connection._cmd_queue.put(("<Cmd1/>", queued_pending))
+    await connection._cmd_queue.put(("<Cmd2/>", queued_done))
+
+    await connection._close_connection()
+
+    assert connection._pending_future is None
+    assert connection._cmd_queue.empty()
+    assert isinstance(pending_fut.exception(), CannotConnect)
+    assert isinstance(queued_pending.exception(), CannotConnect)
+    assert queued_done.cancelled()
+
+    # 2. Already-closed connection (_writer=None, _read_task=None) still drains futures
+    connection._is_ready.set()
+    stale_pending: asyncio.Future[bool] = asyncio.Future()
+    stale_queued: asyncio.Future[bool] = asyncio.Future()
+    connection._pending_future = stale_pending
+    await connection._cmd_queue.put(("<Cmd3/>", stale_queued))
+
+    await connection._close_connection()
+
+    assert connection._is_ready.is_set()
+    assert connection._pending_future is None
+    assert connection._cmd_queue.empty()
+    assert isinstance(stale_pending.exception(), CannotConnect)
+    assert isinstance(stale_queued.exception(), CannotConnect)
+
+
+async def test_queue_and_message_ignore_done_futures_and_self_heal(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify stale cancelled futures never wedge _pending_future or block subsequent commands."""
+    # 1. _process_command_queue skips already-done future without writing
+    done_fut: asyncio.Future[bool] = asyncio.Future()
+    done_fut.cancel()
+    q_task: asyncio.Future[Any] = asyncio.Future()
+    q_task.set_result(('<Request Type="DeviceState"/>\n', done_fut))
+
+    with patch.object(connection, "_write_data", new_callable=AsyncMock) as mock_write:
+        await connection._process_command_queue(q_task)  # type: ignore[arg-type]
+        mock_write.assert_not_awaited()
+    assert connection._pending_future is None
+
+    # 2. _handle_message clears an already-done _pending_future on incoming Update
+    _wire_inline_executor(connection)
+    connection.set_update_callback(AsyncMock())
+    already_done: asyncio.Future[bool] = asyncio.Future()
+    already_done.cancel()
+    connection._pending_future = already_done
+    await connection._handle_message(
+        '<?xml version="1.0"?><Update Type="Status"><Status DUID="1">'
+        '<Attr ID="AC_FUN_OTEMP" Value="17.0"/></Status></Update>'
+    )
+    assert connection._pending_future is None
+
+    # 3. _connection_manager skips cancelled queued command, self-heals done _pending_future,
+    #    and processes the next valid DeviceState command cleanly
+    stale_pre_pending: asyncio.Future[bool] = asyncio.Future()
+    stale_pre_pending.cancel()
+    connection._pending_future = stale_pre_pending
+
+    stale_queued_fut: asyncio.Future[bool] = asyncio.Future()
+    stale_queued_fut.cancel()
+    valid_fut: asyncio.Future[bool] = asyncio.Future()
+    await connection._cmd_queue.put((connection._poll_command, stale_queued_fut))
+    await connection._cmd_queue.put((connection._poll_command, valid_fut))
+
+    connection._writer = _make_safe_writer()
+    read_calls = 0
+    written_cmds: list[str] = []
+    write_done = asyncio.Event()
+
+    async def _controlled_read(_size: int) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            await write_done.wait()
+            return (
+                b'<?xml version="1.0"?><Response Type="DeviceState" Status="Okay">'
+                b'<DeviceState><Device DUID="1">'
+                b'<Attr ID="AC_FUN_POWER" Value="On"/>'
+                b"</Device></DeviceState></Response>"
+            )
+        fut: asyncio.Future[bytes] = asyncio.Future()
+        return await fut
+
+    connection._reader = MagicMock()
+    connection._reader.read = AsyncMock(side_effect=_controlled_read)
+
+    async def _capture_write(cmd: str) -> bool:
+        written_cmds.append(cmd)
+        write_done.set()
+        return True
+
+    with (
+        patch.object(connection, "_write_data", side_effect=_capture_write),
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mgr_task = asyncio.create_task(connection._connection_manager())
+        await asyncio.wait_for(valid_fut, timeout=0.5)
+        mgr_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await mgr_task
+
+    assert valid_fut.result() is True
+    assert connection._pending_future is None
+    assert len(written_cmds) == 1
+
+
+async def test_cancel_propagation_and_cleanup(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify CancelledError is never swallowed in _close_connection, _open_ssl_connection, stop_listening, or execute."""
+    # 1. _close_connection propagates CancelledError during writer.wait_closed()
+    writer_hang = _make_safe_writer()
+    wait_started = asyncio.Event()
+
+    async def _hang_wait_closed() -> None:
+        wait_started.set()
+        await asyncio.Future()
+
+    writer_hang.wait_closed = AsyncMock(side_effect=_hang_wait_closed)
+    connection._writer = writer_hang
+    connection._reader = MagicMock()
+    connection._is_ready.set()
+
+    close_task = asyncio.create_task(connection._close_connection())
+    await wait_started.wait()
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert connection._writer is None
+    assert connection._reader is None
+    assert not connection._is_ready.is_set()
+
+    # 2. _close_connection propagates outer cancellation while awaiting cancelled _read_task
+    #    and closes writer in finally
+    un_cancellable_read = asyncio.create_task(asyncio.sleep(60))
+    await asyncio.sleep(0)
+
+    async def _unyielding_read() -> None:
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0)
+
+    read_task_outer = asyncio.create_task(_unyielding_read())
+    await asyncio.sleep(0)
+    un_cancellable_read.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await un_cancellable_read
+
+    writer_finally = _make_safe_writer()
+    connection._read_task = read_task_outer
+    connection._writer = writer_finally
+    connection._reader = MagicMock()
+
+    outer_close_task = asyncio.create_task(connection._close_connection())
+    await asyncio.sleep(0)
+    outer_close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer_close_task
+    writer_finally.close.assert_called_once()
+    assert connection._writer is None
+
+    # 3. _open_ssl_connection closes raw socket and re-raises CancelledError during sock_connect
+    connection._cfg.host = "10.0.0.1"
+    connection._cfg.port = 2878
+    mock_sock = MagicMock()
+    connect_started = asyncio.Event()
+
+    async def _hang_connect(*_args: Any) -> None:
+        connect_started.set()
+        await asyncio.Future()
+
+    with (
+        patch("socket.socket", return_value=mock_sock),
+        patch("asyncio.get_running_loop") as mock_loop,
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mock_loop.return_value.sock_connect = AsyncMock(side_effect=_hang_connect)
+        ssl_task = asyncio.create_task(
+            connection._open_ssl_connection(None, ssl.CERT_NONE, SUITE_D)
+        )
+        await connect_started.wait()
+        ssl_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ssl_task
+    mock_sock.close.assert_called_once()
+
+    # 4. stop_listening cancels _manager_task blocked inside _close_connection() without hanging
+    writer_block = _make_safe_writer()
+    close_entered = asyncio.Event()
+
+    async def _mgr_blocked_in_close() -> None:
+        connection._writer = writer_block
+        await connection._close_connection()
+
+    async def _block_wait_closed() -> None:
+        close_entered.set()
+        await asyncio.Future()
+
+    writer_block.wait_closed = AsyncMock(side_effect=_block_wait_closed)
+    connection._manager_task = asyncio.create_task(_mgr_blocked_in_close())
+    await close_entered.wait()
+    await asyncio.wait_for(connection.stop_listening(), timeout=0.5)
+    assert connection._manager_task is None
+    assert connection._writer is None
+
+    # 5. async_execute & _post_connect_status_request clean up future on CancelledError
+    connection._manager_task = MagicMock()
+    connection._manager_task.done.return_value = False
+    connection._is_ready.set()
+    connection._cmd_queue = asyncio.Queue()
+
+    exec_task = asyncio.create_task(
+        connection.async_execute(None, None, "<Control/>", None)
+    )
+    await asyncio.sleep(0)
+    _, exec_fut = await connection._cmd_queue.get()
+    connection._pending_future = exec_fut
+    exec_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await exec_task
+    assert exec_fut.cancelled()
+    assert connection._pending_future is None
+
+    connection._cfg.duid = "DUID1"
+    with patch(
+        "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        post_task = asyncio.create_task(connection._post_connect_status_request())
+        await asyncio.sleep(0)
+        _, post_fut = await connection._cmd_queue.get()
+        connection._pending_future = post_fut
+        post_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await post_task
+    assert post_fut.cancelled()
+    assert connection._pending_future is None
+
+
+async def test_ssl_config_deferred_persistence_and_copy(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify SSL config is persisted only after auth succeeds and stored config is copied."""
+    stored_cfg = {"cert": "relative.pem", "cipher_name": SUITE_D[1], "verify_mode": 0}
+    conn_copy = ConnectionSamsung2878(
+        {
+            CONF_MAC: "AA:BB:CC:DD:EE:FF",
+            CONF_IP_ADDRESS: "192.168.1.100",
+            CONF_TOKEN: "tok",
+            "_ssl_config_2878": stored_cfg,
+        },
+        MagicMock(),
+    )
+    assert stored_cfg["cert"] == "relative.pem"
+    assert conn_copy._last_successful_config is not stored_cfg
+    assert conn_copy._last_successful_config is not None
+    assert conn_copy._last_successful_config["cert"] == _resolve_cert_path(
+        "relative.pem"
+    )
+
+    # Failed greeting and InvalidateAccount do NOT overwrite _last_successful_config or call callback
+    connection._cfg.host = "10.0.0.1"
+    connection._cfg.port = 2878
+    connection._last_successful_config = {"cert": None, "cipher_name": "PREV"}
+    connection._connection_init_template = MagicMock()
+    connection._connection_init_template.async_render.return_value = "<Auth/>"
+    mock_ctrl = MagicMock()
+    mock_ctrl.hass = MagicMock()
+    mock_ctrl.on_ssl_config_updated = MagicMock()
+    connection._controller = mock_ctrl
+
+    with (
+        patch("socket.socket"),
+        patch("asyncio.get_running_loop") as mock_loop,
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            return_value=(MagicMock(), _make_safe_writer()),
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+            new_callable=AsyncMock,
+        ),
+        patch.object(
+            connection, "_read_full_response", new_callable=AsyncMock
+        ) as mock_read,
+        patch.object(connection, "_write_data", new_callable=AsyncMock),
+        patch.object(
+            connection,
+            "_parse_and_update_state",
+            new_callable=AsyncMock,
+            return_value=(False, False, None),
+        ),
+    ):
+        mock_loop.return_value.sock_connect = AsyncMock()
+
+        # Greeting failure
+        mock_read.side_effect = ["BAD_GREETING"]
+        with pytest.raises(CannotConnect):
+            await connection._establish_connection_and_handshake()
+        mock_ctrl.on_ssl_config_updated.assert_not_called()
+        assert connection._last_successful_config == {
+            "cert": None,
+            "cipher_name": "PREV",
+        }
+
+        # Session collision (InvalidateAccount)
+        mock_read.side_effect = ["DPLUG-1.6\n", PROTOCOL_2878_INVALIDATE]
+        assert await connection._establish_connection_and_handshake() is False
+        mock_ctrl.on_ssl_config_updated.assert_not_called()
+        assert connection._last_successful_config == {
+            "cert": None,
+            "cipher_name": "PREV",
+        }
