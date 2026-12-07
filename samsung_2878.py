@@ -3,6 +3,7 @@
 """Support for Samsung AC devices using port 2878."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Coroutine
 import contextlib
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import random
 import re
 import socket
 import ssl
+import time
 from typing import Any
 
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
@@ -67,6 +69,15 @@ RECONNECT_FACTOR = 2
 COMMAND_TIMEOUT = 20.0
 WRITE_TIMEOUT = 5.0  # pragma: no mutate
 MAX_RECONNECT_RETRIES = 5
+OFFLINE_MIN_RETRIES = 2
+OFFLINE_GRACE_SECONDS = 30.0
+FLAP_LOG_WINDOW_SEC = 300.0
+FLAP_LOG_BURST_LIMIT = 3
+
+
+class _TcpTransportError(OSError):
+    """Raised when TCP socket connection fails before TLS negotiation."""
+
 
 # --- Wire protocol framing ---
 TAG_XML_DECL = "<?xml"
@@ -184,6 +195,9 @@ class ConnectionSamsung2878(Connection):
     _last_successful_config: dict[str, Any] | None = None
     _negotiated_ssl_config: dict[str, Any] | None = None
     _last_icmp_diagnostic: dict[str, Any] | None = None
+    _disconnected_since: float | None = None
+    _flap_suppression_active: bool = False
+    _suppressed_reconnect_cycles: int = 0
 
     def __init__(
         self,
@@ -204,6 +218,10 @@ class ConnectionSamsung2878(Connection):
         self._ssl_context_cache: dict[tuple[str | None, str, Any], ssl.SSLContext] = {}
         # Track fire-and-forget tasks for clean shutdown
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._disconnect_log_times: deque[float] = deque()
+        self._disconnected_since = None
+        self._flap_suppression_active = False
+        self._suppressed_reconnect_cycles = 0
         self.update_configuration_from_hass(hass_config)
 
     def set_controller_ref(self, controller: Any) -> None:
@@ -493,6 +511,12 @@ class ConnectionSamsung2878(Connection):
             if self._pending_future is future:
                 self._pending_future = None  # pragma: no mutate
             raise
+        except CannotConnect as e:
+            _LOGGER.debug(
+                "%s Post-reconnection status request aborted: %s",
+                self.log_prefix,
+                e,
+            )  # pragma: no mutate
         except Exception as e:
             _LOGGER.error(
                 "%s Failed to queue post-reconnection status request: %s",
@@ -552,10 +576,12 @@ class ConnectionSamsung2878(Connection):
                             async with asyncio.timeout(2.0):
                                 await writer.wait_closed()
                         except TimeoutError:
-                            _LOGGER.warning(
-                                "%s Timeout waiting for connection close, forcing reset",
+                            _LOGGER.debug(
+                                "%s Timeout waiting for connection close, aborting transport",
                                 self.log_prefix,
                             )  # pragma: no mutate
+                            if writer.transport is not None:
+                                writer.transport.abort()
                     except (ConnectionResetError, ssl.SSLError, OSError) as e:
                         _LOGGER.debug(
                             "%s Ignoring error during connection close: %s",
@@ -628,9 +654,36 @@ class ConnectionSamsung2878(Connection):
             try:
                 await self._open_ssl_connection(cert_path, verify_mode, cipher_cfg)
                 return True
-            except (ConnectionRefusedError, TimeoutError, OSError, ssl.SSLError) as e:
-                # Expected when the device is offline or the port is wrong.
+            except (_TcpTransportError, TimeoutError) as e:
+                _LOGGER.debug(
+                    "%s Transport failure during connect (%s); aborting without rotating SSL strategies",
+                    self.log_prefix,
+                    e,
+                )  # pragma: no mutate
+                await self._close_connection()
+                return False
+            except (
+                ssl.SSLEOFError,
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+            ) as e:
+                await self._close_connection()
+                if (
+                    self._last_successful_config is not None
+                    and self._reconnect_retries == 0
+                ):
+                    _LOGGER.debug(
+                        "%s Peer reset/EOF during TLS handshake on proven SSL config (%s); deferring fallback to avoid config drift",
+                        self.log_prefix,
+                        e,
+                    )  # pragma: no mutate
+                    return False
                 last_error = e  # pragma: no mutate
+            except (ssl.SSLError, OSError) as e:
+                # Expected when trying incompatible cipher/cert strategies.
+                last_error = e  # pragma: no mutate
+                await self._close_connection()
             except Exception as e:
                 _LOGGER.warning(
                     "%s Connection with '%s' / '%s' failed unexpectedly: %s. Trying next.",
@@ -640,7 +693,7 @@ class ConnectionSamsung2878(Connection):
                     e,
                 )  # pragma: no mutate
                 last_error = e  # pragma: no mutate
-            await self._close_connection()
+                await self._close_connection()
 
         _LOGGER.debug(
             "%s Could not connect to device (likely offline): %s",
@@ -670,6 +723,9 @@ class ConnectionSamsung2878(Connection):
                 await asyncio.get_running_loop().sock_connect(
                     sock, (self._cfg.host, self._cfg.port)
                 )
+        except (ConnectionRefusedError, TimeoutError, OSError) as err:
+            sock.close()
+            raise _TcpTransportError(str(err)) from err
         except BaseException:
             sock.close()
             raise
@@ -774,9 +830,22 @@ class ConnectionSamsung2878(Connection):
 
     def _on_connection_ready(self) -> None:
         """Reset backoff state and schedule post-reconnection refreshes."""
-        _LOGGER.info("%s Connection ready", self.log_prefix)  # pragma: no mutate
+        now = time.monotonic()
+        if self._flap_suppression_active and (
+            not self._disconnect_log_times
+            or (now - self._disconnect_log_times[-1]) > FLAP_LOG_WINDOW_SEC
+        ):
+            self._flap_suppression_active = False
+            self._suppressed_reconnect_cycles = 0
+
+        if self._flap_suppression_active:
+            _LOGGER.debug("%s Connection ready", self.log_prefix)  # pragma: no mutate
+        else:
+            _LOGGER.info("%s Connection ready", self.log_prefix)  # pragma: no mutate
+
         self._reconnect_delay = INITIAL_RECONNECT_DELAY
         self._reconnect_retries = 0
+        self._disconnected_since = None
         self._is_ready.set()  # Signal that we are ready for commands
 
         # Stateful logging: Log when connection is re-established
@@ -835,7 +904,7 @@ class ConnectionSamsung2878(Connection):
 
     async def _write_data(self, data_str: str) -> bool:
         if not self._writer or self._writer.is_closing():
-            _LOGGER.error(
+            _LOGGER.debug(
                 "%s Write failed: writer is not available", self.log_prefix
             )  # pragma: no mutate
             raise CannotConnect("Connection is not available for writing")
@@ -845,7 +914,7 @@ class ConnectionSamsung2878(Connection):
                 await self._writer.drain()
             return True
         except (TimeoutError, OSError) as e:
-            _LOGGER.error(
+            _LOGGER.debug(
                 "%s Write failed: %s. Closing connection.", self.log_prefix, e
             )  # pragma: no mutate
             await self._close_connection()
@@ -1057,30 +1126,45 @@ class ConnectionSamsung2878(Connection):
         self, offline_type: str = "Network"
     ) -> None:  # pragma: no mutate
         """Force frontend unavailability if retries hit threshold."""
-        if self._reconnect_retries == 2:
-            if not self._persistent_offline_err_logged:
-                if not self._initial_connection_done:
-                    _LOGGER.debug(
-                        "%s AC %s is persistently offline during initial setup.",
-                        self.log_prefix,
-                        offline_type,
-                    )  # pragma: no mutate
-                else:
-                    _LOGGER.warning(
-                        "%s AC %s is persistently offline. Forcing frontend unavailability.",
-                        self.log_prefix,
-                        offline_type,
-                    )  # pragma: no mutate
-                    # Trigger the panic button callback to notify the coordinator immediately
-                    if self._controller and self._controller.on_offline_callback:
-                        self._controller.on_offline_callback(OFFLINE_PANIC_MSG)
-                self._persistent_offline_err_logged = True
-            else:
-                _LOGGER.debug(
-                    "%s AC %s is persistently offline.", self.log_prefix, offline_type
-                )  # pragma: no mutate
+        offline_elapsed = (
+            (time.monotonic() - self._disconnected_since)
+            if self._disconnected_since is not None
+            else 0.0
+        )
+        threshold_reached = self._reconnect_retries >= MAX_RECONNECT_RETRIES or (
+            self._reconnect_retries >= OFFLINE_MIN_RETRIES
+            and offline_elapsed >= OFFLINE_GRACE_SECONDS
+        )
+        if not threshold_reached:
+            return
 
+        if self._persistent_offline_err_logged:
+            _LOGGER.debug(
+                "%s AC %s is persistently offline.", self.log_prefix, offline_type
+            )  # pragma: no mutate
+            return
+
+        self._persistent_offline_err_logged = True
+        if not self._initial_connection_done:
+            _LOGGER.debug(
+                "%s AC %s is persistently offline during initial setup.",
+                self.log_prefix,
+                offline_type,
+            )  # pragma: no mutate
             if self._controller and self._controller.on_connection_failed_callback:
+                self._controller.on_connection_failed_callback()
+            return
+
+        _LOGGER.warning(
+            "%s AC %s is persistently offline. Forcing frontend unavailability.",
+            self.log_prefix,
+            offline_type,
+        )  # pragma: no mutate
+        # Notify the coordinator once (prefer the offline panic callback, fallback to failed callback)
+        if self._controller:
+            if self._controller.on_offline_callback:
+                self._controller.on_offline_callback(OFFLINE_PANIC_MSG)
+            elif self._controller.on_connection_failed_callback:
                 self._controller.on_connection_failed_callback()
 
     async def _check_network_reachability(self) -> bool:
@@ -1107,8 +1191,10 @@ class ConnectionSamsung2878(Connection):
     ) -> bool:
         """Count a failed attempt and sleep with exponential backoff."""
         self._reconnect_retries += 1
+        if self._disconnected_since is None:
+            self._disconnected_since = time.monotonic()
         if offline_type:
-            # After 2 consecutive failures, force unavailability in HA
+            # Force unavailability in HA once threshold & grace period are reached
             self._force_unavailability_if_needed(offline_type)
         delay = self._reconnect_delay
         if jitter:
@@ -1129,16 +1215,47 @@ class ConnectionSamsung2878(Connection):
 
     async def handle_reconnection(self) -> bool:
         """Handle the reconnection process."""
-        # Stateful logging: Log INFO only when an established connection is lost.
+        now = time.monotonic()
+        # Stateful logging: Log INFO only when an established connection is lost (rate-limited if flapping).
         if not self._initial_connection_done:
+            if self._disconnected_since is None:
+                self._disconnected_since = now
             _LOGGER.debug(
                 "%s Establishing initial connection...", self.log_prefix
             )  # pragma: no mutate
             self._is_available = False
         elif self._is_available:
-            _LOGGER.info(
-                "%s Connection lost. Attempting to reconnect...", self.log_prefix
-            )  # pragma: no mutate
+            if self._disconnected_since is None:
+                self._disconnected_since = now
+            while (
+                self._disconnect_log_times
+                and (now - self._disconnect_log_times[0]) > FLAP_LOG_WINDOW_SEC
+            ):
+                self._disconnect_log_times.popleft()
+            self._disconnect_log_times.append(now)
+
+            if len(self._disconnect_log_times) > FLAP_LOG_BURST_LIMIT:
+                if not self._flap_suppression_active:
+                    self._flap_suppression_active = True
+                    self._suppressed_reconnect_cycles = 1
+                    _LOGGER.warning(
+                        "%s Frequent disconnections detected (%d in %ds). Suppressing repetitive connection INFO logs until link stabilizes.",
+                        self.log_prefix,
+                        len(self._disconnect_log_times),
+                        int(FLAP_LOG_WINDOW_SEC),
+                    )  # pragma: no mutate
+                else:
+                    self._suppressed_reconnect_cycles += 1
+                    _LOGGER.debug(
+                        "%s Connection lost. Attempting to reconnect...",
+                        self.log_prefix,
+                    )  # pragma: no mutate
+            else:
+                self._flap_suppression_active = False
+                self._suppressed_reconnect_cycles = 0
+                _LOGGER.info(
+                    "%s Connection lost. Attempting to reconnect...", self.log_prefix
+                )  # pragma: no mutate
             self._is_available = False
         else:
             _LOGGER.debug(
@@ -1162,7 +1279,8 @@ class ConnectionSamsung2878(Connection):
                     )  # pragma: no mutate
                 )
                 self._pending_future = None  # pragma: no mutate
-            return await self._backoff_after_failure()
+            err_offline_type = "Service" if isinstance(e, CannotConnect) else None
+            return await self._backoff_after_failure(err_offline_type)
         return True
 
     async def _connection_manager(self) -> None:
@@ -1400,6 +1518,13 @@ class ConnectionSamsung2878(Connection):
                     future.cancel()
                 if self._pending_future is future:
                     self._pending_future = None  # pragma: no mutate
+                raise
+            except CannotConnect as e:
+                _LOGGER.debug(
+                    "%s Command failed with expected connection error: %s",
+                    self.log_prefix,
+                    e,
+                )  # pragma: no mutate
                 raise
             except Exception as e:
                 _LOGGER.error(

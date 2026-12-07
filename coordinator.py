@@ -250,11 +250,16 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
         )  # pragma: no mutate
 
     @callback
-    def _async_on_connection_failed(self) -> None:
-        """Callback when connection persistently fails."""
+    def _async_mark_offline(self, error: UpdateFailed) -> None:
+        """Cancel pending debounces, clear cached state, and mark coordinator failed."""
         self.debouncer.cancel_all()
         self.controller.clear_state_cache()
-        self.async_set_update_error(UpdateFailed(ERR_PERSISTENT_CONNECTION_FAILURE))
+        self.async_set_update_error(error)
+
+    @callback
+    def _async_on_connection_failed(self) -> None:
+        """Callback when connection persistently fails."""
+        self._async_mark_offline(UpdateFailed(ERR_PERSISTENT_CONNECTION_FAILURE))
 
     @callback
     def _async_handle_persistent_offline(self, reason: str) -> None:
@@ -263,11 +268,7 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
             "%s Network layer declared device offline. Forcing UpdateFailed",
             self.log_prefix,
         )  # pragma: no mutate
-        self.debouncer.cancel_all()
-        self.controller.clear_state_cache()
-        self.async_set_update_error(
-            UpdateFailed(f"{ERR_DEVICE_OFFLINE_PREFIX}: {reason}")
-        )
+        self._async_mark_offline(UpdateFailed(f"{ERR_DEVICE_OFFLINE_PREFIX}: {reason}"))
 
     @callback
     def _async_switch_to_raw_engine(self) -> None:

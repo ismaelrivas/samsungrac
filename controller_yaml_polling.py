@@ -78,6 +78,8 @@ class YamlStatePoller:
     LOCK_SHIELD_SEC = 3.0
     LOCK_PHYSICAL_TIMEOUT_SEC = 15.0
     MAX_LIST_INFLATION_SIZE = 100
+    REPAIR_ISSUE_MIN_ERRORS = 3
+    REPAIR_ISSUE_MIN_OFFLINE_SEC = 300.0
 
     HASS_ATTR_MAP: ClassVar[dict[str, str]] = {
         "hvac": "hvac_mode",
@@ -117,6 +119,8 @@ class YamlStatePoller:
         self._last_device_state: dict[str, Any] | None = None
         self._last_icmp_diagnostic: dict[str, Any] | None = None
         self._consecutive_connection_errors: int = 0
+        self._offline_since: float | None = None
+        self._repair_issue_created: bool = False
 
         self._pure_network_state: dict[str, Any] | None = None
 
@@ -242,10 +246,10 @@ class YamlStatePoller:
             or "unknown"
         )
 
-    def _try_create_repair_issue(self) -> None:
+    def _try_create_repair_issue(self) -> bool:
         """Create a HA repair issue for persistent device offline state."""
         if not self.controller.hass:
-            return
+            return False
         try:
             safe_device_id = self._device_identifier.replace(".", "_").replace(" ", "_")
             config_name = self.controller.config.get("name")
@@ -282,6 +286,8 @@ class YamlStatePoller:
                 e,
                 exc_info=True,
             )
+            return False
+        return True
 
     def _try_delete_repair_issue(self) -> None:
         """Delete the HA repair issue when the device is back online."""
@@ -434,8 +440,14 @@ class YamlStatePoller:
             ConnectionRefusedError,
             OSError,
         ) as e:
+            now_mono = time.monotonic()
+            if self._offline_since is None:
+                self._offline_since = now_mono
+
             if "persistently offline" in str(e):
-                self._consecutive_connection_errors = 2
+                self._consecutive_connection_errors = max(
+                    self._consecutive_connection_errors, 2
+                )
             else:
                 self._consecutive_connection_errors += 1
 
@@ -446,8 +458,13 @@ class YamlStatePoller:
             ):
                 return self._cached_device_state
 
-            if self._consecutive_connection_errors == 3:
-                self._try_create_repair_issue()
+            if (
+                not self._repair_issue_created
+                and self._consecutive_connection_errors >= self.REPAIR_ISSUE_MIN_ERRORS
+                and (now_mono - self._offline_since)
+                >= self.REPAIR_ISSUE_MIN_OFFLINE_SEC
+            ):
+                self._repair_issue_created = self._try_create_repair_issue()
 
             self._clear_state_cache()
             reason = str(e).rsplit(":", maxsplit=1)[-1].strip()  # pragma: no mutate
@@ -465,13 +482,23 @@ class YamlStatePoller:
             )
 
         if self._consecutive_connection_errors > 0:
-            _LOGGER.info(
-                "%s Connection recovered after %d failure(s)",
-                self.controller.log_prefix,
-                self._consecutive_connection_errors,
-            )
-            self._try_delete_repair_issue()
+            if self._consecutive_connection_errors >= self.REPAIR_ISSUE_MIN_ERRORS:
+                _LOGGER.info(
+                    "%s Connection recovered after %d failure(s)",
+                    self.controller.log_prefix,
+                    self._consecutive_connection_errors,
+                )
+            else:
+                _LOGGER.debug(
+                    "%s Connection recovered after %d failure(s)",
+                    self.controller.log_prefix,
+                    self._consecutive_connection_errors,
+                )
+            if self._repair_issue_created:
+                self._try_delete_repair_issue()
+                self._repair_issue_created = False
             self._consecutive_connection_errors = 0
+            self._offline_since = None
 
         self._cached_device_state = full_device_state
         self._last_state_fetch_time = time.monotonic()

@@ -1,9 +1,11 @@
 # pylint: disable=protected-access,redefined-outer-name,unused-import,reimported,wrong-import-order,missing-function-docstring
 """Tests for the ClimateIP sensor platform and entity."""
 
+from decimal import Decimal
+import math
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -13,8 +15,15 @@ from custom_components.climate_ip.entity import SamsungClimateEntity
 from custom_components.climate_ip.helpers import parse_entity_category
 from custom_components.climate_ip.properties import UniqueIdProperty, create_property
 from custom_components.climate_ip.sensor import ClimateIpSensor, async_setup_entry
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntityDescription
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntityDescription,
+    SensorExtraStoredData,
+    SensorStateClass,
+)
 from homeassistant.const import STATE_UNKNOWN, EntityCategory
+from homeassistant.helpers.restore_state import RestoreEntity
 
 
 class DummyProperty:
@@ -702,3 +711,280 @@ def test_yaml_sensor_templates_enum_casing_and_rounding() -> None:
         )
         == "on"
     )
+
+
+def test_total_increasing_sensor_guards(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify total_increasing sensors reject transient zeros, negatives, and non-finite readings."""
+    mock_coord = MagicMock(spec=SamsungClimateCoordinator)
+    mock_coord.unique_id = "test_mac_123"
+    mock_coord.log_prefix = "[SENSOR_TEST]"
+    mock_coord.device_info = {"identifiers": {("climate_ip", "test_mac_123")}}
+    mock_coord.controller = MagicMock()
+    mock_coord.controller.device_state = {}
+
+    prop = DummyProperty(
+        prop_id="used_power",
+        is_valid=True,
+        device_class="energy",
+        unit="kWh",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value=0.0,
+    )
+    desc = SensorEntityDescription(
+        key="used_power",
+        translation_key="used_power",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement="kWh",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+    )
+    sensor = ClimateIpSensor(mock_coord, desc, prop)
+    assert isinstance(sensor, RestoreSensor)
+
+    # Brand-new sensor with no positive history allows legitimate 0.0
+    assert sensor.native_value == 0.0
+    assert sensor._last_positive_total is None
+
+    # Positive update advances value and high-water mark
+    prop.value = "416.2"
+    sensor._update_state()
+    assert sensor.native_value == 416.2
+    assert sensor._last_positive_total == 416.2
+
+    # Transient zero after positive reading is ignored (retains 416.2)
+    prop.value = "0.0"
+    with caplog.at_level("DEBUG"):
+        sensor._update_state()
+    assert sensor.native_value == 416.2
+    assert sensor._last_positive_total == 416.2
+    assert "Ignoring transient zero reading" in caplog.text
+
+    # Negative reading is ignored (retains 416.2)
+    caplog.clear()
+    prop.value = "-5.0"
+    with caplog.at_level("DEBUG"):
+        sensor._update_state()
+    assert sensor.native_value == 416.2
+    assert "Ignoring negative reading" in caplog.text
+
+    # Subsequent larger value updates normally
+    prop.value = "416.3"
+    sensor._update_state()
+    assert sensor.native_value == 416.3
+    assert sensor._last_positive_total == 416.3
+
+    # Non-finite values (NaN / Inf) reset to None with warning
+    for bad_float in ("nan", math.inf):
+        caplog.clear()
+        prop.value = bad_float
+        with caplog.at_level("WARNING"):
+            sensor._update_state()
+        assert sensor.native_value is None
+        assert "Ignoring non-finite sensor value" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_total_increasing_sensor_restore_added_to_hass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify async_added_to_hass restores positive watermarks and suppresses startup 0.0."""
+    mock_coord = MagicMock(spec=SamsungClimateCoordinator)
+    mock_coord.unique_id = "test_mac_123"
+    mock_coord.log_prefix = "[SENSOR_TEST]"
+    mock_coord.device_info = {"identifiers": {("climate_ip", "test_mac_123")}}
+    mock_coord.controller = MagicMock()
+    mock_coord.controller.device_state = {}
+
+    prop = DummyProperty(
+        prop_id="used_power",
+        is_valid=True,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value="0.0",
+    )
+    desc = SensorEntityDescription(
+        key="used_power",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+    )
+    sensor = ClimateIpSensor(mock_coord, desc, prop)
+    assert sensor.native_value == 0.0
+
+    restored_dec = SensorExtraStoredData(
+        native_value=Decimal("416.2"), native_unit_of_measurement="kWh"
+    )
+    with (
+        patch.object(RestoreEntity, "async_added_to_hass", new_callable=AsyncMock),
+        patch.object(
+            sensor,
+            "async_get_last_sensor_data",
+            new_callable=AsyncMock,
+            return_value=restored_dec,
+        ),
+        caplog.at_level("DEBUG"),
+    ):
+        await sensor.async_added_to_hass()
+
+    assert sensor._last_positive_total == 416.2
+    assert sensor.native_value is None
+    assert "Suppressing startup zero reading" in caplog.text
+
+    # Restored value lower than current watermark does not downgrade it; positive native_value preserved
+    prop.value = "500.0"
+    sensor._update_state()
+    restored_lower = SensorExtraStoredData(
+        native_value=100.0, native_unit_of_measurement="kWh"
+    )
+    with (
+        patch.object(RestoreEntity, "async_added_to_hass", new_callable=AsyncMock),
+        patch.object(
+            sensor,
+            "async_get_last_sensor_data",
+            new_callable=AsyncMock,
+            return_value=restored_lower,
+        ),
+    ):
+        await sensor.async_added_to_hass()
+    assert sensor._last_positive_total == 500.0
+    assert sensor.native_value == 500.0
+
+    # Non-total_increasing sensors skip restoration
+    meas_desc = SensorEntityDescription(
+        key="temp", state_class=SensorStateClass.MEASUREMENT
+    )
+    meas_sensor = ClimateIpSensor(mock_coord, meas_desc, DummyProperty(value="0.0"))
+    with (
+        patch.object(RestoreEntity, "async_added_to_hass", new_callable=AsyncMock),
+        patch.object(
+            meas_sensor, "async_get_last_sensor_data", new_callable=AsyncMock
+        ) as mock_last,
+    ):
+        await meas_sensor.async_added_to_hass()
+    mock_last.assert_not_awaited()
+
+    # Invalid/non-positive/bool/None restored data are safely ignored
+    for bad_data in (
+        None,
+        SensorExtraStoredData(native_value=None, native_unit_of_measurement="kWh"),
+        SensorExtraStoredData(native_value=True, native_unit_of_measurement="kWh"),  # type: ignore[arg-type]
+        SensorExtraStoredData(native_value="bad_num", native_unit_of_measurement="kWh"),
+        SensorExtraStoredData(native_value=0.0, native_unit_of_measurement="kWh"),
+        SensorExtraStoredData(native_value=-10.0, native_unit_of_measurement="kWh"),
+        SensorExtraStoredData(native_value=math.nan, native_unit_of_measurement="kWh"),
+    ):
+        fresh = ClimateIpSensor(mock_coord, desc, DummyProperty(value="0.0"))
+        with (
+            patch.object(RestoreEntity, "async_added_to_hass", new_callable=AsyncMock),
+            patch.object(
+                fresh,
+                "async_get_last_sensor_data",
+                new_callable=AsyncMock,
+                return_value=bad_data,
+            ),
+        ):
+            await fresh.async_added_to_hass()
+        assert fresh._last_positive_total is None
+        assert fresh.native_value == 0.0
+
+
+@pytest.mark.asyncio
+async def test_yaml_2878_boot_frame_placeholder_protection() -> None:
+    """Verify samsung_2878.yaml returns None (keeping prior values) for unsynced boot-frame zeros."""
+    base_dir = Path(__file__).resolve().parent.parent
+    yaml_2878 = yaml.safe_load(
+        (base_dir / "samsung_2878.yaml").read_text(encoding="utf-8")
+    )
+    dev_cfg = yaml_2878["device"]
+    sensors_2878 = dev_cfg["sensors"]
+    attrs_2878 = dev_cfg["attributes"]
+
+    connection_base = MagicMock()
+    controller = MagicMock()
+    controller.hass = MagicMock(data={})
+    controller.hass.config.legacy_templates = False
+
+    props = {
+        "attr_used_power": create_property(
+            "used_power", attrs_2878["used_power"], connection_base, controller
+        ),
+        "used_power": create_property(
+            "used_power", sensors_2878["used_power"], connection_base, controller
+        ),
+        "used_time": create_property(
+            "used_time", sensors_2878["used_time"], connection_base, controller
+        ),
+        "filter_use_time": create_property(
+            "filter_use_time",
+            sensors_2878["filter_use_time"],
+            connection_base,
+            controller,
+        ),
+        "split_version": create_property(
+            "split_version", sensors_2878["split_version"], connection_base, controller
+        ),
+        "external_unit_version": create_property(
+            "external_unit_version",
+            sensors_2878["external_unit_version"],
+            connection_base,
+            controller,
+        ),
+    }
+    assert all(p is not None for p in props.values())
+
+    # 1. Normal synced frame populates real values
+    synced_state = {
+        "AC_ADD2_USEDPOWER": "4162",
+        "AC_ADD2_USEDTIME": "21940",
+        "AC_ADD2_FILTER_USE_TIME": "10000",
+        "AC_ADD2_PANEL_VERSION": "131114",
+        "AC_ADD2_OUT_VERSION": "1246985",
+    }
+    controller.pure_device_state = synced_state
+    controller.device_state = synced_state
+    for prop in props.values():
+        assert prop is not None
+        assert prop.is_valid(synced_state) is True
+        await prop.async_update_state(synced_state)
+
+    assert props["attr_used_power"].value == 416.2  # type: ignore[union-attr]
+    assert props["used_power"].value == 416.2  # type: ignore[union-attr]
+    assert props["used_time"].value == 365.67  # type: ignore[union-attr]
+    assert props["filter_use_time"].value == 1000.0  # type: ignore[union-attr]
+    assert str(props["split_version"].value) == "131114"  # type: ignore[union-attr]
+    assert str(props["external_unit_version"].value) == "1246985"  # type: ignore[union-attr]
+
+    # 2. Unsynced Wi-Fi boot frame (0 / 000000): remains valid, evaluates to None, keeps prior values
+    boot_state = {
+        "AC_ADD2_USEDPOWER": "0",
+        "AC_ADD2_USEDTIME": "0",
+        "AC_ADD2_FILTER_USE_TIME": "0",
+        "AC_ADD2_PANEL_VERSION": "000000",
+        "AC_ADD2_OUT_VERSION": "0",
+    }
+    controller.pure_device_state = boot_state
+    controller.device_state = boot_state
+    for key, prop in props.items():
+        assert prop is not None
+        assert prop.is_valid(boot_state) is True, f"{key} must stay valid on boot"
+        assert prop.calculate_value_from_state(boot_state) is None, (
+            f"{key} should render None on boot"
+        )
+        await prop.async_update_state(boot_state)
+
+    assert props["attr_used_power"].value == 416.2  # type: ignore[union-attr]
+    assert props["used_power"].value == 416.2  # type: ignore[union-attr]
+    assert props["used_time"].value == 365.67  # type: ignore[union-attr]
+    assert props["filter_use_time"].value == 1000.0  # type: ignore[union-attr]
+    assert str(props["split_version"].value) == "131114"  # type: ignore[union-attr]
+    assert str(props["external_unit_version"].value) == "1246985"  # type: ignore[union-attr]
+
+    # 3. Legitimate zero (e.g. filter reset / brand-new unit) with real panel/out versions passes through
+    legit_zero_state = {
+        "AC_ADD2_USEDPOWER": "0",
+        "AC_ADD2_USEDTIME": "0",
+        "AC_ADD2_FILTER_USE_TIME": "0",
+        "AC_ADD2_PANEL_VERSION": "131114",
+        "AC_ADD2_OUT_VERSION": "1246985",
+    }
+    assert props["filter_use_time"].calculate_value_from_state(legit_zero_state) == 0.0  # type: ignore[union-attr]
+    assert props["used_power"].calculate_value_from_state(legit_zero_state) == 0.0  # type: ignore[union-attr]
+    assert props["used_time"].calculate_value_from_state(legit_zero_state) == 0.0  # type: ignore[union-attr]
