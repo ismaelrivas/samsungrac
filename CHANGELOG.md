@@ -1,5 +1,17 @@
 # Changelog
 
+## [10.0.2b3] - 2026-12-07
+
+### Samsung 2878 Resilience, Long-Term Statistics & Polling Fixes
+- **Long-Term Statistics & Boot-Frame Protection (`sensor.py`, `samsung_2878.yaml`)**: Inherited `RestoreSensor` in `ClimateIpSensor` to restore a persisted positive high-water mark (`_last_positive_total`) for `TOTAL_INCREASING` sensors, rejecting non-finite, negative, and transient `0.0` readings after positive history; guarded `used_power`, `used_time`, `filter_use_time`, `split_version`, and `external_unit_version` `status_template` entries in `samsung_2878.yaml` to return `None` when `AC_ADD2_PANEL_VERSION` or `AC_ADD2_OUT_VERSION` report unsynced all-zero boot placeholders (`"000000"` / `"0"`).
+- **Single-Dispatch Unavailability & Reconnect Grace Period (`samsung_2878.py`, `coordinator.py`)**: Extracted shared `SamsungClimateCoordinator._async_mark_offline()`, unified `_force_unavailability_if_needed()` to dispatch at most one offline callback per disconnect latched via `_persistent_offline_err_logged`, and raised the unavailability threshold to `MAX_RECONNECT_RETRIES` (5) or `>= 2` retries after `30s` elapsed offline (`OFFLINE_GRACE_SECONDS = 30.0`).
+- **TLS Config Drift Prevention & Transport Teardown (`samsung_2878.py`)**: Classified TCP connect failures as `_TcpTransportError` so `_connect_ssl()` aborts without rotating TLS cipher/cert combinations on pure TCP errors or first-retry EOF/reset drops when a working SSL config is already cached; aborted dead transports (`writer.transport.abort()`) at `DEBUG` on `wait_closed()` timeouts.
+- **Reconnect Log Noise Reduction (`samsung_2878.py`)**: Handled transient `CannotConnect` errors in `async_execute()`, `_post_connect_status_request()`, and `_write_data()` at `DEBUG`, and added burst throttling (`FLAP_LOG_BURST_LIMIT = 3` within `300s`) emitting one `WARNING` during continuous flapping before lowering repeated `Connection lost` / `Connection ready` logs to `DEBUG`.
+- **Repair Issue Hysteresis (`controller_yaml_polling.py`)**: Required both `>= 3` consecutive polling errors and `>= 300s` continuous offline duration (`REPAIR_ISSUE_MIN_OFFLINE_SEC = 300.0`) before creating `device_offline_*` repair issues, and only cleared repair issues that were actually created.
+
+### Quality Assurance
+- **Verified Test & Coverage Baseline**: **671 passed** unit tests (0 failed) with **97.82% total coverage** (**100%** on `config_flow.py` and `diagnostics.py`), passing all Home Assistant Core 2026.10 toolchain checks (`ruff`, `mypy`, `pylint`, `hassfest`, `translations`, `licenses`, and `prek`).
+
 ## [10.0.2b2] - 2026-12-06
 
 ### Home Assistant 2026.10 / 2026.11 Compatibility & Device Registry
