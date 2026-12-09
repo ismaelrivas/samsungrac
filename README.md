@@ -2,7 +2,7 @@
 
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-Core%202026.x%20Ready-blue?style=for-the-badge&logo=home-assistant)
 ![Mutation Score](https://img.shields.io/badge/Mutation%20Score-100%25-brightgreen.svg)
-![Unit Tests](https://img.shields.io/badge/Unit%20Tests-671%20Passed-brightgreen?style=for-the-badge)
+![Unit Tests](https://img.shields.io/badge/Unit%20Tests-673%20Passed-brightgreen?style=for-the-badge)
 ![Quality Scale](https://img.shields.io/badge/Quality%20Scale-Gold%20Master-gold?style=for-the-badge)
 ![HACS](https://img.shields.io/badge/HACS-Custom%20Repository-orange?style=for-the-badge)
 
@@ -12,15 +12,15 @@ A highly resilient, mathematically verified, and asynchronously optimized custom
 
 ## 🏆 Version History & Release Notes (v10.0.2b3)
 
-This release hardens Samsung 2878 reconnection stability and sensor data integrity under rapid Wi-Fi module reboot loops: guarding `TOTAL_INCREASING` energy/usage sensors and diagnostic templates against unsynced boot-frame zeros, enforcing a 30s single-dispatch unavailability grace period, preventing spurious TLS cipher/certificate drift, throttling reconnect log bursts, and adding 300s hysteresis for `device_offline_*` repair issues—backed by **671 passed unit tests** (**97.82% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
+This release hardens Samsung 2878 reconnection stability and sensor data integrity under rapid Wi-Fi module reboot loops: guarding `TOTAL_INCREASING` energy/usage sensors and diagnostic templates against unsynced boot-frame zeros, enforcing a 30s single-dispatch unavailability grace period, preventing spurious TLS cipher/certificate drift, throttling reconnect log bursts, and adding 300s hysteresis for `device_offline_*` repair issues—backed by **673 passed unit tests** (**97.83% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
 
 **Engineering Highlights:**
 * 📊 **Long-Term Statistics & Boot-Frame Protection (`sensor.py`, `samsung_2878.yaml`):** `ClimateIpSensor` now inherits `RestoreSensor` to enforce a persisted positive high-water mark on `TOTAL_INCREASING` entities, while `samsung_2878.yaml` suppresses unsynced `"000000"` / `"0"` boot-frame placeholders across `used_power`, `used_time`, `filter_use_time`, `split_version`, and `external_unit_version`.
 * 🛡️ **Single-Dispatch Unavailability & 30s Grace Period (`samsung_2878.py`, `coordinator.py`):** Shared `_async_mark_offline()` and a latched `_force_unavailability_if_needed()` prevent duplicate error callbacks and tolerate short reconnect cycles (`MAX_RECONNECT_RETRIES` = 5 or `>= 2` retries after `OFFLINE_GRACE_SECONDS` = 30s).
 * 🔐 **TLS Config Drift Prevention & Transport Teardown (`samsung_2878.py`):** Distinguishes `_TcpTransportError` from TLS errors so `_connect_ssl()` avoids unnecessary cipher rotation and cached config overwrites on pure TCP or first-retry drops, and aborts hung transports cleanly on `wait_closed()` timeouts.
-* 🪵 **Reconnect Log Noise Reduction (`samsung_2878.py`):** Downgrades transient `CannotConnect` write/execute errors to `DEBUG` and rate-limits `Connection lost` / `Connection ready` bursts after 3 disconnects within 300s.
+* 🪵 **Reconnect Log Noise Reduction & Automatic Cloud-Shutdown Advisory (`samsung_2878.py`, `const.py`, `strings.json`, `translations/*.json`):** Downgrades transient `CannotConnect` write/execute errors to `DEBUG`, rate-limits `Connection lost` / `Connection ready` bursts after 3 disconnects within 300s, and raises an auto-clearing localized `samsung_2878_frequent_disconnections` Repair Issue explaining the DNS/WAN mitigation for Samsung's December 1, 2026 cloud shutdown.
 * 🔔 **Repair Issue Hysteresis (`controller_yaml_polling.py`):** Requires both `>= 3` consecutive polling errors and `>= 300s` continuous offline duration before raising `device_offline_*` repair issues.
-* 🧪 **Verified Core 2026.10 Baseline:** **671 passed unit tests** (0 failed) with **97.82% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
+* 🧪 **Verified Core 2026.10 Baseline:** **673 passed unit tests** (0 failed) with **97.83% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
 
 ---
 
@@ -38,6 +38,21 @@ This integration supports multiple hardware generations of Samsung Air Condition
 
 > [!TIP]
 > **SmartThings Devices & EHS Heat Pumps**: For newer Samsung ACs or heat pumps that communicate via SmartThings, this integration provides dedicated **SmartThings HVAC** and **SmartThings DHW** REST profiles. The integration connects to the SmartThings Cloud API (`api.smartthings.com`) using an access token, which is automatically retrieved if the official Home Assistant SmartThings integration is installed.
+
+> [!WARNING]
+> **Samsung Smart Appliance Legacy Cloud Shutdown (December 1, 2026) — Action Recommended for Port `2878` Units:**
+> Samsung permanently shut down the legacy **Samsung Smart Appliance** cloud service (`s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com`) on **December 1, 2026**, replacing those endpoints with a static shutdown notice page.
+>
+> On 2012–2015 Samsung RAC units (`samsung_2878`), the legacy firmware may enter a **~30-second Wi-Fi disconnect/reset loop** when trying to reach those decommissioned endpoints (causing repeated 10–15 s ICMP/TCP dropouts and `Connection lost` reconnects).
+>
+> Because `climate_ip` communicates **100% locally over LAN (Port 2878)**, you can completely stop this loop by blocking both domains at DNS level (`NXDOMAIN`) or blocking WAN/Internet access for the AC on your router while keeping LAN access open:
+> * **AdGuard Home** (Custom filtering rules, replacing `192.168.1.50` with your AC's static IP and ensuring filtering is enabled for that client):
+>   ```text
+>   ||s1.samsungsmartappliance.com^$client='192.168.1.50'
+>   ||www.samsungsmartappliance.com^$client='192.168.1.50'
+>   ```
+> * **Pi-hole / Local DNS:** Add `s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com` to the blocklist (globally or scoped to the AC's client group).
+> * **Router Firewall:** Block outbound Internet (WAN) access for the AC's static IP/MAC while allowing local LAN traffic to Home Assistant.
 
 ---
 
@@ -357,6 +372,9 @@ logger:
   * Ensure your Samsung AC is connected to a 2.4 GHz Wi-Fi network and assigned a static DHCP lease.
   * Verify local IP reachability using ping or by checking port availability (`Test-NetConnection <IP> -Port 8888` on Windows, or `nc -zv <IP> 8888` on Linux).
   * Check that client isolation (AP isolation) is disabled in your router settings.
+* **Port 2878 Disconnecting Every ~30 Seconds (`Frequent disconnections detected`):**
+  * Caused by Samsung's December 1, 2026 shutdown of the legacy `samsungsmartappliance.com` cloud endpoints.
+  * Block `s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com` in AdGuard Home / Pi-hole (returning `NXDOMAIN`), or block outbound Internet (WAN) access for the AC in your router firewall while keeping LAN access enabled.
 * **Token Acquisition Fails on Port 2878:**
   * Ensure the unit is plugged into mains power but **powered OFF (standby)** before clicking Submit.
   * When prompted in the UI, press the physical **Power** button on the original Samsung remote control within 30 seconds.

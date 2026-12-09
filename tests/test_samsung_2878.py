@@ -17,7 +17,9 @@ import pytest
 from custom_components.climate_ip import samsung_2878 as samsung_module
 from custom_components.climate_ip.const import (
     CONF_CERT,
+    DOMAIN,
     GLOBAL_HTTP_TIMEOUT,
+    ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
     PROTOCOL_2878_DPLUG,
     PROTOCOL_2878_DRC,
     PROTOCOL_2878_INVALIDATE,
@@ -27,6 +29,7 @@ from custom_components.climate_ip.const import (
 from custom_components.climate_ip.exceptions import AuthError, CannotConnect
 from custom_components.climate_ip.helpers import safe_xml_to_dict
 from custom_components.climate_ip.samsung_2878 import (
+    CLOUD_SHUTDOWN_LEARN_MORE_URL,
     CONF_DUID,
     DEFAULT_CERT_PATH,
     DEFAULT_CIPHERS,
@@ -48,6 +51,7 @@ from custom_components.climate_ip.samsung_2878 import (
     _resolve_cert_path,
 )
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
+from homeassistant.helpers.issue_registry import IssueSeverity
 
 
 def _make_safe_writer() -> MagicMock:
@@ -2811,3 +2815,186 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
             r.levelno == logging.INFO and "Connection ready" in r.message
             for r in caplog.records
         )
+
+
+async def test_flapping_repair_issue_creation_and_message_autoclear(
+    hass: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify frequent disconnects create a repair issue once and auto-clear on steady polling."""
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test.samsung_2878.repair"),
+        hass=hass,
+    )
+    ctrl = MagicMock()
+    ctrl.hass = hass
+    ctrl.unique_id = "BC8CCD5B54F6"
+    ctrl.log_prefix = "[5B54F6]"
+    ctrl.config = {"name": "Living Room AC"}
+    ctrl.name = "Fallback Name"
+    ctrl.request_refresh_callback = None
+    conn._controller = ctrl
+    conn._initial_connection_done = True
+    conn._is_available = True
+
+    mono_now = 2000.0
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
+        patch.object(
+            conn,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            conn,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_issue"
+        ) as mock_create,
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+        patch.object(conn, "_parse_and_update_state", return_value=(False, True, {})),
+    ):
+        for cycle in range(FLAP_LOG_BURST_LIMIT):
+            mono_now = 2000.0 + cycle * 30.0
+            assert await conn.handle_reconnection() is True
+            conn._on_connection_ready()
+        mock_create.assert_not_called()
+
+        # 4th disconnect within 300s creates repair issue once
+        mono_now = 2090.0
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert await conn.handle_reconnection() is True
+        assert conn._flapping_repair_created is True
+        mock_create.assert_called_once_with(
+            hass,
+            DOMAIN,
+            "samsung_2878_flapping_BC8CCD5B54F6",
+            is_fixable=False,
+            is_persistent=False,
+            severity=IssueSeverity.WARNING,
+            translation_key=ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
+            translation_placeholders={
+                "device_name": "Living Room AC",
+                "ip_address": "192.168.0.101",
+                "domain_s1": "s1.samsungsmartappliance.com",
+                "domain_www": "www.samsungsmartappliance.com",
+            },
+            learn_more_url=CLOUD_SHUTDOWN_LEARN_MORE_URL,
+        )
+        assert any(
+            "Created repair issue 'samsung_2878_flapping_BC8CCD5B54F6'" in r.message
+            for r in caplog.records
+        )
+
+        # 5th disconnect does not recreate the issue; still active before window elapses
+        mono_now = 2120.0
+        conn._is_available = True
+        assert await conn.handle_reconnection() is True
+        assert mock_create.call_count == 1
+        await conn._handle_message("<Update/>")
+        mock_delete.assert_not_called()
+
+        # Once quiet > FLAP_LOG_WINDOW_SEC, steady _handle_message traffic auto-clears it
+        mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        await conn._handle_message("<Update/>")
+        mock_delete.assert_called_once_with(
+            hass, DOMAIN, "samsung_2878_flapping_BC8CCD5B54F6"
+        )
+        assert conn._flapping_repair_created is False
+        assert conn._flap_suppression_active is False
+
+
+async def test_flapping_repair_issue_ready_clear_stop_and_guards(
+    hass: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify _on_connection_ready / stop_listening clear, name resolution, and error guards."""
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "AA:BB:CC:11:22:33",
+            CONF_IP_ADDRESS: "192.168.0.150",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test.samsung_2878.repair_guards"),
+    )
+
+    # 1. No hass -> create returns False, delete returns safely
+    assert conn._try_create_flapping_repair_issue() is False
+    conn._try_delete_flapping_repair_issue()
+
+    # 2. Device name resolution fallbacks
+    assert conn._flapping_repair_device_name() == "Samsung AC AABBCC112233"
+
+    class _CtrlWithName:
+        hass = None
+        unique_id = "uid.dot 1"
+        log_prefix = "[uid]"
+        config = None
+        name = "Bedroom AC"
+
+    conn._controller = _CtrlWithName()
+    assert conn._flapping_repair_device_name() == "Bedroom AC"
+    assert conn._flapping_repair_issue_id() == "samsung_2878_flapping_uid_dot_1"
+
+    # 3. Exceptions in async_create_issue / async_delete_issue are caught safely
+    conn._hass = hass
+    with patch(
+        "custom_components.climate_ip.samsung_2878.async_create_issue",
+        side_effect=RuntimeError("registry error"),
+    ):
+        assert conn._try_create_flapping_repair_issue() is False
+
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue",
+            side_effect=RuntimeError("delete error"),
+        ),
+        caplog.at_level(logging.DEBUG),
+    ):
+        conn._try_delete_flapping_repair_issue()
+    assert any("Failed to clear repair issue" in r.message for r in caplog.records)
+
+    # 4. _on_connection_ready clears repair issue once stability window expires
+    conn._disconnect_log_times.append(100.0)
+    conn._flap_suppression_active = True
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            return_value=100.0 + FLAP_LOG_WINDOW_SEC + 5.0,
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+    ):
+        conn._on_connection_ready()
+    mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
+    assert conn._flapping_repair_created is False
+
+    # 5. stop_listening clears active repair issue on teardown
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+        patch.object(conn, "_close_connection", new_callable=AsyncMock),
+    ):
+        await conn.stop_listening()
+    mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
+    assert conn._flapping_repair_created is False

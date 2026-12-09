@@ -19,6 +19,11 @@ from typing import Any
 
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.issue_registry import (
+    IssueSeverity,
+    async_create_issue,
+    async_delete_issue,
+)
 from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.template import Template
 
@@ -29,7 +34,9 @@ from .const import (
     CONFIG_DEVICE_CONNECTION_TEMPLATE,
     CONFIG_DEVICE_POWER_TEMPLATE,
     DEFAULT_CONF_CERT_FILE,
+    DOMAIN,
     GLOBAL_HTTP_TIMEOUT,
+    ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
     PROTOCOL_2878_ATTR,
     PROTOCOL_2878_ATTR_ID,
     PROTOCOL_2878_ATTR_VALUE,
@@ -73,6 +80,7 @@ OFFLINE_MIN_RETRIES = 2
 OFFLINE_GRACE_SECONDS = 30.0
 FLAP_LOG_WINDOW_SEC = 300.0
 FLAP_LOG_BURST_LIMIT = 3
+CLOUD_SHUTDOWN_LEARN_MORE_URL = "https://github.com/ismaelrivas/samsungrac#readme"
 
 
 class _TcpTransportError(OSError):
@@ -198,6 +206,7 @@ class ConnectionSamsung2878(Connection):
     _disconnected_since: float | None = None
     _flap_suppression_active: bool = False
     _suppressed_reconnect_cycles: int = 0
+    _flapping_repair_created: bool = False
 
     def __init__(
         self,
@@ -222,6 +231,7 @@ class ConnectionSamsung2878(Connection):
         self._disconnected_since = None
         self._flap_suppression_active = False
         self._suppressed_reconnect_cycles = 0
+        self._flapping_repair_created = False
         self.update_configuration_from_hass(hass_config)
 
     def set_controller_ref(self, controller: Any) -> None:
@@ -316,6 +326,9 @@ class ConnectionSamsung2878(Connection):
                 ) or not manager_task.cancelled():
                     raise
         self._fail_pending_commands("Connection stopped")
+        if self._flapping_repair_created:
+            self._try_delete_flapping_repair_issue()
+            self._flapping_repair_created = False
         await self._close_connection()
 
     def update_configuration_from_hass(
@@ -831,12 +844,7 @@ class ConnectionSamsung2878(Connection):
     def _on_connection_ready(self) -> None:
         """Reset backoff state and schedule post-reconnection refreshes."""
         now = time.monotonic()
-        if self._flap_suppression_active and (
-            not self._disconnect_log_times
-            or (now - self._disconnect_log_times[-1]) > FLAP_LOG_WINDOW_SEC
-        ):
-            self._flap_suppression_active = False
-            self._suppressed_reconnect_cycles = 0
+        self._reset_flap_state_if_stabilized(now)
 
         if self._flap_suppression_active:
             _LOGGER.debug("%s Connection ready", self.log_prefix)  # pragma: no mutate
@@ -1081,6 +1089,8 @@ class ConnectionSamsung2878(Connection):
         # Update internal state for redundant 'Power On' logic.
         if parsed_data:
             self._device_status.update(parsed_data)
+        if self._flap_suppression_active or self._flapping_repair_created:
+            self._reset_flap_state_if_stabilized(time.monotonic())
 
         # A command completes on a 'DeviceControl Okay' response or on any other
         # response carrying state data; a poll only completes on a DeviceState response.
@@ -1167,6 +1177,109 @@ class ConnectionSamsung2878(Connection):
             elif self._controller.on_connection_failed_callback:
                 self._controller.on_connection_failed_callback()
 
+    def _flapping_repair_issue_id(self) -> str:
+        """Build the unique repair issue ID for frequent 2878 disconnections."""
+        raw_id = (
+            (
+                getattr(self._controller, "unique_id", None)
+                if self._controller is not None
+                else None
+            )
+            or self._cfg.duid
+            or self._cfg.host
+            or "unknown"
+        )
+        safe_id = str(raw_id).replace(".", "_").replace(":", "_").replace(" ", "_")
+        return f"samsung_2878_flapping_{safe_id}"
+
+    def _flapping_repair_device_name(self) -> str:
+        """Resolve the human-readable device name for flapping repair placeholders."""
+        if self._controller is not None:
+            cfg = getattr(self._controller, "config", None)
+            if isinstance(cfg, dict) and cfg.get("name"):
+                return str(cfg["name"])
+            ctrl_name = getattr(self._controller, "name", None)
+            if ctrl_name:
+                return str(ctrl_name)
+        return f"Samsung AC {self._cfg.duid or self._cfg.host or '2878'}"
+
+    def _try_create_flapping_repair_issue(self) -> bool:
+        """Create a Home Assistant repair issue when port 2878 flaps rapidly."""
+        hass = self._hass or (self._controller.hass if self._controller else None)
+        if not hass:
+            return False
+        issue_id = self._flapping_repair_issue_id()
+        try:
+            async_create_issue(
+                hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=IssueSeverity.WARNING,
+                translation_key=ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
+                translation_placeholders={
+                    "device_name": self._flapping_repair_device_name(),
+                    "ip_address": self._cfg.host or "Unknown",
+                    "domain_s1": "s1.samsungsmartappliance.com",
+                    "domain_www": "www.samsungsmartappliance.com",
+                },
+                learn_more_url=CLOUD_SHUTDOWN_LEARN_MORE_URL,
+            )
+            _LOGGER.info(
+                "%s Created repair issue '%s' for frequent disconnections",
+                self.log_prefix,
+                issue_id,
+            )  # pragma: no mutate
+        except Exception as err:
+            _LOGGER.debug(
+                "%s Failed to create repair issue '%s': %s",
+                self.log_prefix,
+                issue_id,
+                err,
+                exc_info=True,
+            )  # pragma: no mutate
+            return False
+        return True
+
+    def _try_delete_flapping_repair_issue(self) -> None:
+        """Delete the frequent-disconnection repair issue once the link stabilizes."""
+        hass = self._hass or (self._controller.hass if self._controller else None)
+        if not hass:
+            return
+        issue_id = self._flapping_repair_issue_id()
+        try:
+            async_delete_issue(hass, DOMAIN, issue_id)
+            _LOGGER.debug(
+                "%s Cleared repair issue '%s' (link stabilized)",
+                self.log_prefix,
+                issue_id,
+            )  # pragma: no mutate
+        except Exception as err:
+            _LOGGER.debug(
+                "%s Failed to clear repair issue '%s': %s",
+                self.log_prefix,
+                issue_id,
+                err,
+                exc_info=True,
+            )  # pragma: no mutate
+
+    def _reset_flap_state_if_stabilized(self, now: float) -> None:
+        """Reset flap suppression and clear the repair issue after quiet operation."""
+        if not (self._flap_suppression_active or self._flapping_repair_created):
+            return
+        if (
+            self._disconnect_log_times
+            and (now - self._disconnect_log_times[-1]) <= FLAP_LOG_WINDOW_SEC
+        ):
+            return
+        self._flap_suppression_active = False
+        self._suppressed_reconnect_cycles = 0
+        self._disconnect_log_times.clear()
+        if self._flapping_repair_created:
+            self._try_delete_flapping_repair_issue()
+            self._flapping_repair_created = False
+
     async def _check_network_reachability(self) -> bool:
         """Ping the host and store the ICMP diagnostic to aid troubleshooting."""
         network_reachable = True
@@ -1244,6 +1357,10 @@ class ConnectionSamsung2878(Connection):
                         len(self._disconnect_log_times),
                         int(FLAP_LOG_WINDOW_SEC),
                     )  # pragma: no mutate
+                    if not self._flapping_repair_created:
+                        self._flapping_repair_created = (
+                            self._try_create_flapping_repair_issue()
+                        )
                 else:
                     self._suppressed_reconnect_cycles += 1
                     _LOGGER.debug(

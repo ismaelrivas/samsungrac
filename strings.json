@@ -277,6 +277,10 @@
             "title": "{device_name} - Disconnected ({ip_address})",
             "description": "The device **{device_name}** at **{ip_address}** is persistently unreachable. Please verify power and network connection."
         },
+        "samsung_2878_frequent_disconnections": {
+            "title": "{device_name} - Frequent disconnections ({ip_address})",
+            "description": "The Samsung Port 2878 unit **{device_name}** at **{ip_address}** is disconnecting repeatedly.\n\nSamsung permanently shut down the legacy **Samsung Smart Appliance** cloud service on **December 1, 2026**, which can cause 2012-2015 units to enter a ~30-second Wi-Fi reset loop when trying to reach those decommissioned endpoints.\n\nBecause this integration works 100% locally over LAN, you can stop the loop by blocking `{domain_s1}` and `{domain_www}` in your local DNS (AdGuard Home / Pi-hole, returning `NXDOMAIN`) or blocking outbound Internet (WAN) access for `{ip_address}` on your router while keeping local LAN access enabled.\n\nThis notice will clear automatically once the connection remains stable."
+        },
         "auto_healing_raw": {
             "title": "Connection mode updated ({device_name})",
             "fix_flow": {

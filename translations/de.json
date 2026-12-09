@@ -277,6 +277,10 @@
             "title": "{device_name} getrennt ({ip_address})",
             "description": "Das Gerät **{device_name}** unter **{ip_address}** ist nicht erreichbar. Bitte überprüfen Sie Stromversorgung und Netzwerkverbindung."
         },
+        "samsung_2878_frequent_disconnections": {
+            "title": "{device_name} - Häufige Verbindungsabbrüche ({ip_address})",
+            "description": "Das Samsung-Gerät (Port 2878) **{device_name}** unter **{ip_address}** verliert wiederholt die Verbindung.\n\nSamsung hat den alten Cloud-Dienst **Samsung Smart Appliance** am **1. Dezember 2026** endgültig eingestellt, wodurch Geräte der Baujahre 2012–2015 beim Verbindungsversuch zu diesen abgeschalteten Servern in eine ca. 30-sekündige WLAN-Neustartschleife geraten können.\n\nDa diese Integration zu 100 % lokal im LAN arbeitet, können Sie die Schleife beenden, indem Sie `{domain_s1}` und `{domain_www}` in Ihrem lokalen DNS (AdGuard Home / Pi-hole mit `NXDOMAIN`) blockieren oder den ausgehenden Internetzugriff (WAN) für `{ip_address}` im Router sperren, während der lokale LAN-Zugriff aktiv bleibt.\n\nDieser Hinweis wird automatisch entfernt, sobald die Verbindung stabil bleibt."
+        },
         "auto_healing_raw": {
             "title": "Verbindungsmodus aktualisiert ({device_name})",
             "fix_flow": {
