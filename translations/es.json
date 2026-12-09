@@ -277,6 +277,10 @@
             "title": "{device_name} - desconectado ({ip_address})",
             "description": "El dispositivo **{device_name}** en **{ip_address}** no está localizable. Verifica la alimentación y la conexión a tu red local."
         },
+        "samsung_2878_frequent_disconnections": {
+            "title": "{device_name} - Desconexiones frecuentes ({ip_address})",
+            "description": "La unidad Samsung de puerto 2878 **{device_name}** en **{ip_address}** se está desconectando repetidamente.\n\nSamsung cerró definitivamente el servicio en la nube **Samsung Smart Appliance** el **1 de diciembre de 2026**, lo que puede hacer que equipos de 2012-2015 entren en un bucle de reinicio Wi-Fi cada ~30 segundos al intentar contactar con esos servidores.\n\nComo esta integración funciona 100 % en local por LAN, puedes detener el bucle bloqueando `{domain_s1}` y `{domain_www}` en tu DNS local (AdGuard Home / Pi-hole devolviendo `NXDOMAIN`) o bloqueando el acceso saliente a Internet (WAN) para `{ip_address}` en tu router manteniendo el acceso LAN.\n\nEste aviso desaparecerá automáticamente cuando la conexión se estabilice."
+        },
         "auto_healing_raw": {
             "title": "Modo de conexión actualizado ({device_name})",
             "fix_flow": {
@@ -332,7 +336,11 @@
                 "name": "Temperatura Exterior"
             },
             "filter_clean_alarm": {
-                "name": "Alarma Filtro Limpio"
+                "name": "Alarma Filtro Limpio",
+                "state": {
+                    "on": "Encendido",
+                    "off": "Apagado"
+                }
             },
             "filter_time": {
                 "name": "Tiempo Filtro"
@@ -341,10 +349,18 @@
                 "name": "Tiempo Alarma Filtro"
             },
             "auto_clean": {
-                "name": "Limpieza Automática"
+                "name": "Limpieza Automática",
+                "state": {
+                    "on": "Encendido",
+                    "off": "Apagado"
+                }
             },
             "purify": {
-                "name": "Purificar"
+                "name": "Purificar",
+                "state": {
+                    "on": "Encendido",
+                    "off": "Apagado"
+                }
             },
             "used_power": {
                 "name": "Consumo Eléctrico"

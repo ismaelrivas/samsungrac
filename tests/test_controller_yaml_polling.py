@@ -1,5 +1,6 @@
 """Canonical orthogonal test suite for YamlStatePoller."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1102,57 +1103,107 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
     raw_nested["Devices"][0]["sub"]["temp"] = 99
     assert poller._pure_network_state["Devices"][0]["sub"]["temp"] == 21
 
-    # "persistently offline" from 0 jumps directly to 2
+    # "persistently offline" from 0 jumps directly to 2 (and preserves higher counts)
     ctrl.loader.state_getter.async_update_state = AsyncMock(
         side_effect=CannotConnect("persistently offline")
     )
     poller._cached_device_state = {"power": "on"}
     poller._consecutive_connection_errors = 0
-    res_po = await poller.async_update_state()
-    assert res_po == {"power": "on"}
-    assert poller._consecutive_connection_errors == 2
-
-    # Generic error from 0 goes to 1
-    ctrl.loader.state_getter.async_update_state.side_effect = CannotConnect(
-        "Timeout HTTP"
-    )
-    poller._consecutive_connection_errors = 0
-    res_g = await poller.async_update_state()
-    assert res_g == {"power": "on"}
-    assert poller._consecutive_connection_errors == 1
-
-    # 3rd error triggers repair issue creation and raises UpdateFailed
-    poller._consecutive_connection_errors = 2
-    with (
-        patch(
-            "custom_components.climate_ip.controller_yaml_polling.async_create_issue"
-        ) as mock_issue,
-        patch(
-            "custom_components.climate_ip.controller_yaml_polling._LOGGER.info"
-        ) as mock_info,
+    poller._offline_since = None
+    mono_now = 100.0
+    with patch(
+        "custom_components.climate_ip.controller_yaml_polling.time.monotonic",
+        side_effect=lambda: mono_now,
     ):
-        with pytest.raises(UpdateFailed, match="Device unreachable: Timeout HTTP"):
+        res_po = await poller.async_update_state()
+        assert res_po == {"power": "on"}
+        assert poller._consecutive_connection_errors == 2
+        assert poller._offline_since == 100.0
+
+        # Generic error from 0 goes to 1 and records _offline_since
+        ctrl.loader.state_getter.async_update_state.side_effect = CannotConnect(
+            "Timeout HTTP"
+        )
+        poller._consecutive_connection_errors = 0
+        poller._offline_since = None
+        mono_now = 200.0
+        res_g = await poller.async_update_state()
+        assert res_g == {"power": "on"}
+        assert poller._consecutive_connection_errors == 1
+        assert poller._offline_since == 200.0
+
+        # 3rd error BEFORE REPAIR_ISSUE_MIN_OFFLINE_SEC (300s) raises UpdateFailed WITHOUT creating repair issue
+        poller._consecutive_connection_errors = 2
+        mono_now = 250.0
+        with (
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling.async_create_issue"
+            ) as mock_issue_early,
+            pytest.raises(UpdateFailed, match="Device unreachable: Timeout HTTP"),
+        ):
             await poller.async_update_state()
         assert poller._consecutive_connection_errors == 3
-        mock_issue.assert_called_once_with(
-            ctrl.hass,
-            DOMAIN,
-            "device_offline_192_168_1_100",
-            is_fixable=False,
-            is_persistent=False,
-            severity=IssueSeverity.WARNING,
-            translation_key="connection_failed",
-            translation_placeholders={
-                "device_name": "Samsung AC 192.168.1.100",
-                "host": "192.168.1.100",
-                "ip_address": "192.168.1.100",
-            },
-        )
-        mock_info.assert_called_once()
-        assert poller._cached_device_state is None
+        assert poller._repair_issue_created is False
+        mock_issue_early.assert_not_called()
 
-    # Connection recovered
+        # Recovery before repair issue created logs INFO (>=3 failures) and does NOT call async_delete_issue
+        ctrl.loader.state_getter.async_update_state.side_effect = None
+        ctrl.loader.state_getter.async_update_state.return_value = {"power": "on"}
+        ctrl.loader.state_getter.value = {"power": "on"}
+        with patch(
+            "custom_components.climate_ip.controller_yaml_polling.async_delete_issue"
+        ) as mock_del_early:
+            await poller.async_update_state()
+        mock_del_early.assert_not_called()
+        assert poller._consecutive_connection_errors == 0
+        assert poller._offline_since is None
+
+        # Error once elapsed >= 300s triggers repair issue creation exactly once
+        ctrl.loader.state_getter.async_update_state.side_effect = CannotConnect(
+            "Timeout HTTP"
+        )
+        poller._consecutive_connection_errors = 2
+        poller._offline_since = 200.0
+        mono_now = 200.0 + poller.REPAIR_ISSUE_MIN_OFFLINE_SEC
+        with (
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling.async_create_issue"
+            ) as mock_issue,
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling._LOGGER.info"
+            ) as mock_info,
+        ):
+            with pytest.raises(UpdateFailed, match="Device unreachable: Timeout HTTP"):
+                await poller.async_update_state()
+            assert poller._consecutive_connection_errors == 3
+            assert poller._repair_issue_created is True
+            mock_issue.assert_called_once_with(
+                ctrl.hass,
+                DOMAIN,
+                "device_offline_192_168_1_100",
+                is_fixable=False,
+                is_persistent=False,
+                severity=IssueSeverity.WARNING,
+                translation_key="connection_failed",
+                translation_placeholders={
+                    "device_name": "Samsung AC 192.168.1.100",
+                    "host": "192.168.1.100",
+                    "ip_address": "192.168.1.100",
+                },
+            )
+            mock_info.assert_called_once()
+            assert poller._cached_device_state is None
+
+            # 4th error does NOT re-create repair issue
+            mock_issue.reset_mock()
+            with pytest.raises(UpdateFailed, match="Device unreachable: Timeout HTTP"):
+                await poller.async_update_state()
+            assert poller._consecutive_connection_errors == 4
+            mock_issue.assert_not_called()
+
+    # Connection recovered after repair issue created -> deletes issue & resets state
     poller._consecutive_connection_errors = 3
+    poller._repair_issue_created = True
     ctrl.loader.state_getter.async_update_state.side_effect = None
     ctrl.loader.state_getter.async_update_state.return_value = {"power": "on"}
     ctrl.loader.state_getter.value = {"power": "on"}
@@ -1163,9 +1214,32 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         res_rec = await poller.async_update_state()
         assert res_rec == {"power": "on"}
         assert poller._consecutive_connection_errors == 0
+        assert poller._repair_issue_created is False
+        assert poller._offline_since is None
         mock_del_issue.assert_called_once_with(
             ctrl.hass, DOMAIN, "device_offline_192_168_1_100"
         )
+
+    # Brief 1-error recovery logs DEBUG (not INFO)
+    ctrl.loader.state_getter.async_update_state.side_effect = None
+    poller._consecutive_connection_errors = 1
+    poller._offline_since = 100.0
+    with (
+        patch(
+            "custom_components.climate_ip.controller_yaml_polling._LOGGER.debug"
+        ) as mock_dbg_rec,
+        patch(
+            "custom_components.climate_ip.controller_yaml_polling._LOGGER.info"
+        ) as mock_info_rec,
+    ):
+        await poller.async_update_state()
+    assert poller._consecutive_connection_errors == 0
+    assert poller._offline_since is None
+    mock_info_rec.assert_not_called()
+    assert any(
+        "Connection recovered after" in str(c.args[0])
+        for c in mock_dbg_rec.call_args_list
+    )
 
     # full_device_state is None
     ctrl.loader.state_getter.async_update_state.return_value = None
@@ -1424,7 +1498,7 @@ async def test_initial_device_discovery() -> None:
 
 @pytest.mark.asyncio
 async def test_async_shutdown() -> None:
-    """Test poller connection shutdown and exception handling."""
+    """Test poller connection shutdown without blocking sleep and with CancelledError cleanup."""
     ctrl = DummyController()
     poller = YamlStatePoller(ctrl)
 
@@ -1433,23 +1507,61 @@ async def test_async_shutdown() -> None:
     conn.close = AsyncMock()
     ctrl.loader.connection = conn
 
-    with patch(
-        "custom_components.climate_ip.controller_yaml_polling.asyncio.sleep",
-        AsyncMock(),
-    ) as mock_sleep:
+    with patch("asyncio.sleep", AsyncMock()) as mock_sleep:
         await poller.async_shutdown()
-        mock_sleep.assert_awaited_once_with(1.0)
+        mock_sleep.assert_not_called()
         conn.stop_listening.assert_awaited_once()
         conn.close.assert_awaited_once()
         assert ctrl.loader.connection is None
 
     ctrl.loader.connection = None
-    with patch(
-        "custom_components.climate_ip.controller_yaml_polling.asyncio.sleep",
-        AsyncMock(),
-    ) as mock_sleep:
+    with patch("asyncio.sleep", AsyncMock()) as mock_sleep:
         await poller.async_shutdown()
-        mock_sleep.assert_awaited_once_with(1.0)
+        mock_sleep.assert_not_called()
+
+    # CancelledError propagates while still clearing connection reference
+    conn_cancel = AsyncMock()
+    conn_cancel.stop_listening = AsyncMock(side_effect=asyncio.CancelledError())
+    conn_cancel.close = AsyncMock()
+    ctrl.loader.connection = conn_cancel
+    with pytest.raises(asyncio.CancelledError):
+        await poller.async_shutdown()
+    assert ctrl.loader.connection is None
+    conn_cancel.close.assert_not_called()
+
+
+def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -> None:
+    """Verify props_by_id keeps first-wins operation when a sensor shares the same id."""
+    ctrl = DummyController()
+    poller = YamlStatePoller(ctrl)
+
+    switch_op = MagicMock(id="auto_clean")
+    del switch_op.should_evict_all_locks
+    switch_op.convert_hass_to_dev.return_value = "On"
+    switch_op.calculate_value_from_state.return_value = "off"
+
+    homonymous_sensor = MagicMock(id="auto_clean")
+    del homonymous_sensor.should_evict_all_locks
+    del homonymous_sensor.convert_hass_to_dev
+    homonymous_sensor.calculate_value_from_state.return_value = "off"
+
+    poller._get_state_node_from_prop = MagicMock(return_value="AC_ADD_AUTOCLEAN")
+    poller._get_hass_attr_for_op_id = MagicMock(return_value="auto_clean")
+
+    dev_state: dict[str, Any] = {"AC_ADD_AUTOCLEAN": "Off"}
+    with patch("time.monotonic", return_value=101.0):
+        poller._pending_updates = {"auto_clean": ("on", 100.0)}
+        poller._apply_anti_flicker_locks(
+            [switch_op, homonymous_sensor],
+            dev_state,
+            {"AC_ADD_AUTOCLEAN": "Off"},
+            is_prediction=False,
+            changed_keys=None,
+        )
+
+    assert switch_op.value == "on"
+    assert dev_state["AC_ADD_AUTOCLEAN"] == "On"
+    switch_op.convert_hass_to_dev.assert_called_once_with("on")
 
 
 def test_pure_network_state_selects_unit_by_id() -> None:

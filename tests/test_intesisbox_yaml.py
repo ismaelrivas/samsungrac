@@ -210,7 +210,12 @@ async def test_intesisbox_offline_error_and_repair_lifecycle(
     poller._cached_device_state = {"ONOFF": "ON"}
     poller._consecutive_connection_errors = 0
 
+    mono_now = 100.0
     with (
+        patch(
+            "custom_components.climate_ip.controller_yaml_polling.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
         patch.object(
             YamlController, "available", new_callable=PropertyMock, return_value=True
         ),
@@ -229,12 +234,14 @@ async def test_intesisbox_offline_error_and_repair_lifecycle(
             assert poller._consecutive_connection_errors == 1
 
             # 2nd failure: cache/grace
+            mono_now = 160.0
             state2 = await poller.async_get_status()
             assert state2 == {"ONOFF": "ON"}
             assert not mock_create_issue.called
             assert poller._consecutive_connection_errors == 2
 
-            # 3rd failure: threshold reached -> triggers repair issue
+            # 3rd failure after min offline duration: threshold reached -> triggers repair issue
+            mono_now = 100.0 + poller.REPAIR_ISSUE_MIN_OFFLINE_SEC
             with pytest.raises(UpdateFailed):
                 await poller.async_get_status()
 

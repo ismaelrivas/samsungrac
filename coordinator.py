@@ -74,7 +74,7 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
         controller: ControllerInterface,
         entry: ConfigEntry,
         device_info: dict[str, Any] | None = None,
-        parent_unique_id: str | None = None,
+        via_device_id: str | None = None,
     ) -> None:  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
         """Initialize the data coordinator."""
         self.controller = controller
@@ -150,12 +150,12 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
 
             # NOTE: For sub-devices, we DO NOT include 'connections' (MAC) to prevent
             # Home Assistant from merging multiple units behind the same gateway into one.
-            if parent_unique_id:
-                self.device_info = DeviceInfo(  # type: ignore[typeddict-unknown-key]
+            if via_device_id:
+                self.device_info = DeviceInfo(
                     identifiers={(DOMAIN, safe_uid)},
                     name=final_name,
                     manufacturer=MANUFACTURER_SAMSUNG,
-                    via_device=(DOMAIN, parent_unique_id),
+                    via_device_id=via_device_id,
                 )  # pragma: no mutate
             else:
                 self.device_info = DeviceInfo(
@@ -250,11 +250,16 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
         )  # pragma: no mutate
 
     @callback
-    def _async_on_connection_failed(self) -> None:
-        """Callback when connection persistently fails."""
+    def _async_mark_offline(self, error: UpdateFailed) -> None:
+        """Cancel pending debounces, clear cached state, and mark coordinator failed."""
         self.debouncer.cancel_all()
         self.controller.clear_state_cache()
-        self.async_set_update_error(UpdateFailed(ERR_PERSISTENT_CONNECTION_FAILURE))
+        self.async_set_update_error(error)
+
+    @callback
+    def _async_on_connection_failed(self) -> None:
+        """Callback when connection persistently fails."""
+        self._async_mark_offline(UpdateFailed(ERR_PERSISTENT_CONNECTION_FAILURE))
 
     @callback
     def _async_handle_persistent_offline(self, reason: str) -> None:
@@ -263,11 +268,7 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
             "%s Network layer declared device offline. Forcing UpdateFailed",
             self.log_prefix,
         )  # pragma: no mutate
-        self.debouncer.cancel_all()
-        self.controller.clear_state_cache()
-        self.async_set_update_error(
-            UpdateFailed(f"{ERR_DEVICE_OFFLINE_PREFIX}: {reason}")
-        )
+        self._async_mark_offline(UpdateFailed(f"{ERR_DEVICE_OFFLINE_PREFIX}: {reason}"))
 
     @callback
     def _async_switch_to_raw_engine(self) -> None:
@@ -607,6 +608,11 @@ class SamsungClimateCoordinator(DataUpdateCoordinator[ClimateIPDeviceState]):
         self.debouncer.cancel_all()
         await self.controller.async_clear_pending_updates(list(properties.keys()))
         await self.async_request_refresh()
+
+    @callback
+    def set_via_device_id(self, via_device_id: str) -> None:
+        """Link this coordinator's DeviceInfo to a registered parent device ID."""
+        self.device_info["via_device_id"] = via_device_id
 
     @property
     def log_prefix(self) -> str:

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import logging
 import os
 from pathlib import Path
 import socket
@@ -16,7 +17,9 @@ import pytest
 from custom_components.climate_ip import samsung_2878 as samsung_module
 from custom_components.climate_ip.const import (
     CONF_CERT,
+    DOMAIN,
     GLOBAL_HTTP_TIMEOUT,
+    ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
     PROTOCOL_2878_DPLUG,
     PROTOCOL_2878_DRC,
     PROTOCOL_2878_INVALIDATE,
@@ -26,13 +29,18 @@ from custom_components.climate_ip.const import (
 from custom_components.climate_ip.exceptions import AuthError, CannotConnect
 from custom_components.climate_ip.helpers import safe_xml_to_dict
 from custom_components.climate_ip.samsung_2878 import (
+    CLOUD_SHUTDOWN_LEARN_MORE_URL,
     CONF_DUID,
     DEFAULT_CERT_PATH,
     DEFAULT_CIPHERS,
     DEFAULT_NETWORK_DIAGNOSTIC,
+    FLAP_LOG_BURST_LIMIT,
+    FLAP_LOG_WINDOW_SEC,
     INITIAL_RECONNECT_DELAY,
     MAX_RECONNECT_DELAY,
+    MAX_RECONNECT_RETRIES,
     NO_CERT_CIPHERS,
+    OFFLINE_GRACE_SECONDS,
     OFFLINE_PANIC_MSG,
     SUITE_A,
     SUITE_C,
@@ -43,6 +51,7 @@ from custom_components.climate_ip.samsung_2878 import (
     _resolve_cert_path,
 )
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
+from homeassistant.helpers.issue_registry import IssueSeverity
 
 
 def _make_safe_writer() -> MagicMock:
@@ -757,7 +766,7 @@ async def test_close_connection_edge_cases(connection: ConnectionSamsung2878) ->
     assert pending_read.cancelled()
     assert connection._read_task is None
 
-    # 3. Already done _read_task is not cancelled again; writer TimeoutError & OSError handled
+    # 3. Already done _read_task is not cancelled again; writer TimeoutError aborts transport at DEBUG
     done_read = MagicMock()
     done_read.done.return_value = True
     connection._read_task = done_read
@@ -765,14 +774,24 @@ async def test_close_connection_edge_cases(connection: ConnectionSamsung2878) ->
     writer.wait_closed.side_effect = TimeoutError()
     connection._writer = writer
     connection._reader = MagicMock()
-    with patch(
-        "custom_components.climate_ip.samsung_2878.asyncio.timeout",
-        wraps=asyncio.timeout,
-    ) as mock_close_to:
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.timeout",
+            wraps=asyncio.timeout,
+        ) as mock_close_to,
+        patch.object(samsung_module._LOGGER, "warning") as mock_warn,
+        patch.object(samsung_module._LOGGER, "debug") as mock_dbg,
+    ):
         await connection._close_connection()
     mock_close_to.assert_called_once_with(2.0)
     done_read.cancel.assert_not_called()
     writer.close.assert_called_once()
+    writer.transport.abort.assert_called_once()
+    mock_warn.assert_not_called()
+    assert any(
+        "Timeout waiting for connection close, aborting transport" in str(c.args[0])
+        for c in mock_dbg.call_args_list
+    )
     assert connection._writer is None
     assert connection._reader is None
 
@@ -1164,24 +1183,105 @@ async def test_establish_connection_socket_and_cipher_fallback(
 async def test_establish_connection_all_ciphers_refused(
     connection: ConnectionSamsung2878,
 ) -> None:
-    """Verify exhausting all SSL strategies on ConnectionRefusedError returns False."""
+    """Verify TCP transport failures abort immediately without rotating SSL strategies."""
     connection._cfg.host = "192.168.1.50"
+    connection._cfg.cert = "/custom/cert.pem"
     connection._controller = MagicMock()
     connection._controller.hass = MagicMock()
     connection._controller.on_ssl_config_updated = None
 
+    for tcp_err in (ConnectionRefusedError(), TimeoutError(), OSError("no route")):
+        with (
+            patch("socket.socket"),
+            patch("asyncio.get_running_loop") as mock_loop,
+            patch(
+                "asyncio.open_connection",
+                new_callable=AsyncMock,
+            ) as mock_open,
+            patch(
+                "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+                new_callable=AsyncMock,
+            ),
+        ):
+            mock_loop.return_value.sock_connect = AsyncMock(side_effect=tcp_err)
+            assert await connection._establish_connection_and_handshake() is False
+            # Must abort on first TCP failure rather than hammering port 2878 with 12 attempts
+            assert mock_loop.return_value.sock_connect.await_count == 1
+            mock_open.assert_not_awaited()
+
+
+async def test_connect_ssl_tcp_vs_tls_handling(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify peer reset/EOF with proven SSL config avoids drift while retry > 0 rotates."""
+    connection._cfg.host = "10.0.0.1"
+    connection._cfg.port = 2878
+    connection._cfg.cert = "/custom/cert.pem"
+    proven_cfg = {
+        "cert": "/custom/cert.pem",
+        "cipher_name": SUITE_A[1],
+        "verify_mode": ssl.CERT_REQUIRED,
+    }
+    connection._last_successful_config = dict(proven_cfg)
+
+    # 1. Peer SSLEOFError / ConnectionResetError on proven config with retries==0 aborts immediately
+    for tls_transient in (ssl.SSLEOFError("eof"), ConnectionResetError("reset")):
+        connection._reconnect_retries = 0
+        with (
+            patch("socket.socket"),
+            patch("asyncio.get_running_loop") as mock_loop,
+            patch(
+                "asyncio.open_connection",
+                new_callable=AsyncMock,
+                side_effect=tls_transient,
+            ) as mock_open,
+            patch(
+                "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+                new_callable=AsyncMock,
+            ),
+        ):
+            mock_loop.return_value.sock_connect = AsyncMock()
+            assert await connection._connect_ssl() is False
+            assert mock_open.await_count == 1
+            assert connection._last_successful_config == proven_cfg
+
+    # 2. Timeout during TLS handshake aborts immediately without rotating
+    connection._reconnect_retries = 2
     with (
         patch("socket.socket"),
         patch("asyncio.get_running_loop") as mock_loop,
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=TimeoutError("tls timeout"),
+        ) as mock_open_to,
         patch(
             "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
             new_callable=AsyncMock,
         ),
     ):
-        mock_loop.return_value.sock_connect = AsyncMock(
-            side_effect=ConnectionRefusedError
-        )
-        assert await connection._establish_connection_and_handshake() is False
+        mock_loop.return_value.sock_connect = AsyncMock()
+        assert await connection._connect_ssl() is False
+        assert mock_open_to.await_count == 1
+
+    # 3. SSLEOFError when retries > 0 DOES rotate through fallback strategies
+    connection._reconnect_retries = 1
+    with (
+        patch("socket.socket"),
+        patch("asyncio.get_running_loop") as mock_loop,
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=[ssl.SSLEOFError("eof"), (MagicMock(), _make_safe_writer())],
+        ) as mock_open_rot,
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mock_loop.return_value.sock_connect = AsyncMock()
+        assert await connection._connect_ssl() is True
+        assert mock_open_rot.await_count == 2
 
 
 async def test_establish_connection_greeting_template_and_auth_errors(
@@ -1523,8 +1623,11 @@ def _failed_future(err: Exception) -> asyncio.Future[bytes]:
 # ============================================================================
 
 
-def test_force_unavailability_if_needed(connection: ConnectionSamsung2878) -> None:
-    """Verify threshold, initial-setup suppression, and controller callback dispatch."""
+def test_force_unavailability_if_needed(
+    connection: ConnectionSamsung2878,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify retry/grace thresholds, single callback dispatch, and suppression rules."""
     sig = inspect.signature(ConnectionSamsung2878._force_unavailability_if_needed)
     assert sig.parameters["offline_type"].default == "Network"
 
@@ -1533,43 +1636,79 @@ def test_force_unavailability_if_needed(connection: ConnectionSamsung2878) -> No
         log_prefix = "[strict_id]"
 
         def __init__(self) -> None:
-            self.on_offline_callback = MagicMock()
-            self.on_connection_failed_callback = MagicMock()
+            self.on_offline_callback: Any = MagicMock()
+            self.on_connection_failed_callback: Any = MagicMock()
 
     ctrl = _StrictController()
     connection._controller = ctrl
-
-    # Retries != 2 -> no action
-    connection._reconnect_retries = 1
-    connection._force_unavailability_if_needed("Network")
-    ctrl.on_offline_callback.assert_not_called()
-    ctrl.on_connection_failed_callback.assert_not_called()
-    assert connection._persistent_offline_err_logged is False
-
-    # Retries == 2 during startup (_initial_connection_done=False) -> suppresses panic callback
-    connection._reconnect_retries = 2
-    connection._initial_connection_done = False
-    connection._force_unavailability_if_needed("Network")
-    ctrl.on_offline_callback.assert_not_called()
-    ctrl.on_connection_failed_callback.assert_called_once()
-    assert connection._persistent_offline_err_logged is True
-
-    # Retries == 2 after connected once -> fires panic callback once, suppresses on repeat
-    connection._persistent_offline_err_logged = False
     connection._initial_connection_done = True
-    ctrl.on_connection_failed_callback.reset_mock()
-    connection._force_unavailability_if_needed("Service")
-    ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
-    ctrl.on_connection_failed_callback.assert_called_once()
-    assert connection._persistent_offline_err_logged is True
 
-    ctrl.on_offline_callback.reset_mock()
-    ctrl.on_connection_failed_callback.reset_mock()
-    connection._force_unavailability_if_needed("Service")
-    ctrl.on_offline_callback.assert_not_called()
+    with patch(
+        "custom_components.climate_ip.samsung_2878.time.monotonic", return_value=110.0
+    ):
+        # 1. retries == 2 but elapsed < OFFLINE_GRACE_SECONDS (10s < 30s) -> no action
+        connection._disconnected_since = 100.0
+        connection._reconnect_retries = 2
+        connection._force_unavailability_if_needed("Network")
+        ctrl.on_offline_callback.assert_not_called()
+        ctrl.on_connection_failed_callback.assert_not_called()
+        assert connection._persistent_offline_err_logged is False
+
+        # 2. retries == 1 even after grace elapsed -> no action
+        connection._disconnected_since = 50.0
+        connection._reconnect_retries = 1
+        connection._force_unavailability_if_needed("Network")
+        ctrl.on_offline_callback.assert_not_called()
+        ctrl.on_connection_failed_callback.assert_not_called()
+        assert connection._persistent_offline_err_logged is False
+
+    # 3. Initial setup (_initial_connection_done=False) once threshold met -> only failed callback
+    with patch(
+        "custom_components.climate_ip.samsung_2878.time.monotonic",
+        return_value=100.0 + OFFLINE_GRACE_SECONDS,
+    ):
+        connection._disconnected_since = 100.0
+        connection._reconnect_retries = 2
+        connection._initial_connection_done = False
+        connection._force_unavailability_if_needed("Network")
+        ctrl.on_offline_callback.assert_not_called()
+        ctrl.on_connection_failed_callback.assert_called_once()
+        assert connection._persistent_offline_err_logged is True
+
+        # 4. Established connection with retries==2 and elapsed>=30s -> WARNING and ONLY on_offline_callback
+        connection._persistent_offline_err_logged = False
+        connection._initial_connection_done = True
+        ctrl.on_connection_failed_callback.reset_mock()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            connection._force_unavailability_if_needed("Service")
+        ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
+        ctrl.on_connection_failed_callback.assert_not_called()
+        assert connection._persistent_offline_err_logged is True
+        offline_records = [
+            r
+            for r in caplog.records
+            if "is persistently offline. Forcing frontend unavailability." in r.message
+        ]
+        assert len(offline_records) == 1
+        assert offline_records[0].levelno == logging.WARNING
+
+        # 5. Repeat call while already logged fires neither callback
+        ctrl.on_offline_callback.reset_mock()
+        ctrl.on_connection_failed_callback.reset_mock()
+        connection._force_unavailability_if_needed("Service")
+        ctrl.on_offline_callback.assert_not_called()
+        ctrl.on_connection_failed_callback.assert_not_called()
+
+    # 6. Fallback to on_connection_failed_callback when on_offline_callback is None; MAX_RECONNECT_RETRIES threshold
+    connection._persistent_offline_err_logged = False
+    connection._disconnected_since = None
+    connection._reconnect_retries = MAX_RECONNECT_RETRIES
+    ctrl.on_offline_callback = None
+    connection._force_unavailability_if_needed("Network")
     ctrl.on_connection_failed_callback.assert_called_once()
 
-    # Controller missing attributes raises AttributeError (verifies direct attribute access)
+    # 7. Controller missing attributes raises AttributeError (verifies direct attribute access)
     class _EmptyController:
         unique_id = "empty_id"
         log_prefix = "[empty_id]"
@@ -1593,7 +1732,12 @@ async def test_check_reachability_and_backoff_calculations(
     ctrl.on_connection_failed_callback = MagicMock()
     connection._controller = ctrl
 
+    mono_now = 100.0
     with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
         patch(
             "custom_components.climate_ip.samsung_2878.async_check_network_reachability",
             new_callable=AsyncMock,
@@ -1611,7 +1755,7 @@ async def test_check_reachability_and_backoff_calculations(
             new_callable=AsyncMock,
         ) as mock_sleep,
     ):
-        # 1. Network down (ping=False): exact sleep without jitter, backoff doubles, 2nd triggers offline
+        # 1. Network down (ping=False): exact sleep without jitter, backoff doubles, 2nd after 30s triggers offline
         mock_ping.return_value = False
         connection._reconnect_delay = 10.0
         connection._reconnect_retries = 0
@@ -1638,12 +1782,14 @@ async def test_check_reachability_and_backoff_calculations(
         mock_ping.assert_awaited_once_with("", "[uid_2878]")
         connection._cfg.host = "192.168.1.50"
 
+        mono_now = 100.0 + OFFLINE_GRACE_SECONDS
         mock_sleep.reset_mock()
         assert await connection.handle_reconnection() is False
         mock_sleep.assert_awaited_once_with(20.0)
         assert connection._reconnect_retries == 2
         assert connection._reconnect_delay == 40.0
         ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
+        ctrl.on_connection_failed_callback.assert_not_called()
 
         # 2. Ping True, handshake False -> jitter applied, delay capped at MAX_RECONNECT_DELAY (60)
         mock_sleep.reset_mock()
@@ -2173,6 +2319,39 @@ async def test_queue_and_message_ignore_done_futures_and_self_heal(
     assert len(written_cmds) == 1
 
 
+async def test_handle_reconnection_delegates_err_offline_type(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify CannotConnect delegates 'Service' while AuthError passes None to backoff."""
+    with (
+        patch.object(
+            connection,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            connection,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+        ) as mock_hs,
+        patch.object(
+            connection,
+            "_backoff_after_failure",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_backoff,
+    ):
+        mock_hs.side_effect = CannotConnect("handshake fail")
+        assert await connection.handle_reconnection() is False
+        mock_backoff.assert_awaited_once_with("Service")
+
+        mock_backoff.reset_mock()
+        mock_hs.side_effect = AuthError("auth fail")
+        assert await connection.handle_reconnection() is False
+        mock_backoff.assert_awaited_once_with(None)
+
+
 async def test_cancel_propagation_and_cleanup(
     connection: ConnectionSamsung2878,
 ) -> None:
@@ -2385,3 +2564,437 @@ async def test_ssl_config_deferred_persistence_and_copy(
             "cert": None,
             "cipher_name": "PREV",
         }
+
+
+async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify cold start logs DEBUG instead of misleading INFO 'Connection lost'."""
+    real_logger = logging.getLogger("test.samsung_2878.cold_start")
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        real_logger,
+    )
+
+    with (
+        patch.object(
+            conn,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            conn,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        caplog.at_level(logging.DEBUG, logger="test.samsung_2878.cold_start"),
+    ):
+        # 1. Cold start: _initial_connection_done is False -> DEBUG, no INFO "Connection lost"
+        assert conn._initial_connection_done is False
+        assert conn._is_available is True
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.DEBUG
+            and "Establishing initial connection..." in r.message
+            for r in caplog.records
+        )
+        assert not any("Connection lost" in r.message for r in caplog.records)
+
+        # 2. Initial _on_connection_ready: logs INFO "Connection ready", NOT "Connection re-established"
+        caplog.clear()
+        conn._on_connection_ready()
+        assert conn._is_available is True
+        assert conn._initial_connection_done is True
+        assert any(
+            r.levelno == logging.INFO and "Connection ready" in r.message
+            for r in caplog.records
+        )
+        assert not any("Connection re-established" in r.message for r in caplog.records)
+
+        # 3. Real disconnect after established session -> INFO "Connection lost"
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.INFO
+            and "Connection lost. Attempting to reconnect..." in r.message
+            for r in caplog.records
+        )
+
+        # 4. Subsequent retry while already down -> DEBUG "Connection is down", no INFO
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._is_available is False
+        assert any(
+            r.levelno == logging.DEBUG
+            and "Connection is down. Attempting to reconnect..." in r.message
+            for r in caplog.records
+        )
+        assert not any(r.levelno == logging.INFO for r in caplog.records)
+
+        # 5. Recovery _on_connection_ready -> logs DEBUG "Connection re-established"
+        caplog.clear()
+        conn._on_connection_ready()
+        assert conn._is_available is True
+        assert any(
+            r.levelno == logging.DEBUG and "Connection re-established" in r.message
+            for r in caplog.records
+        )
+
+
+async def test_cannot_connect_logged_as_debug_not_error(
+    connection: ConnectionSamsung2878,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CannotConnect in async_execute / _post_connect_status_request logs DEBUG, not ERROR."""
+    monkeypatch.setattr(samsung_module, "COMMAND_TIMEOUT", 0.05)
+    connection._manager_task = MagicMock()
+    connection._manager_task.done.return_value = False
+    connection._is_ready.set()
+
+    async def _raise_cannot_connect(item: tuple[str, asyncio.Future[bool]]) -> None:
+        _, fut = item
+        fut.set_exception(CannotConnect("Connection closed"))
+
+    connection._cmd_queue = MagicMock()
+    connection._cmd_queue.put = AsyncMock(side_effect=_raise_cannot_connect)
+
+    caplog.clear()
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+        pytest.raises(CannotConnect, match="Connection closed"),
+    ):
+        await connection.async_execute(None, None, "<Test/>", None)
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Command failed with expected connection error" in r.message
+        for r in caplog.records
+    )
+
+    # Unexpected Exception still logs ERROR
+    async def _raise_runtime(item: tuple[str, asyncio.Future[bool]]) -> None:
+        _, fut = item
+        fut.set_exception(RuntimeError("unexpected boom"))
+
+    connection._cmd_queue.put = AsyncMock(side_effect=_raise_runtime)
+    caplog.clear()
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+        pytest.raises(RuntimeError, match="unexpected boom"),
+    ):
+        await connection.async_execute(None, None, "<Test/>", None)
+    assert any(
+        r.levelno == logging.ERROR and "Command failed with exception" in r.message
+        for r in caplog.records
+    )
+
+    # _post_connect_status_request logs CannotConnect at DEBUG, not ERROR
+    connection._cmd_queue.put = AsyncMock(side_effect=CannotConnect("closed"))
+    caplog.clear()
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            new_callable=AsyncMock,
+        ),
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+    ):
+        await connection._post_connect_status_request()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Post-reconnection status request aborted" in r.message
+        for r in caplog.records
+    )
+
+
+async def test_handle_reconnection_flap_suppression_and_recovery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify rapid flapping throttles repetitive INFO logs after burst limit and recovers."""
+    logger_name = "test.samsung_2878.flap"
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger(logger_name),
+    )
+    conn._initial_connection_done = True
+    conn._is_available = True
+
+    mono_now = 1000.0
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
+        patch.object(
+            conn,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            conn,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+    ):
+        # First FLAP_LOG_BURST_LIMIT (3) disconnects within window emit INFO
+        for cycle in range(FLAP_LOG_BURST_LIMIT):
+            mono_now = 1000.0 + cycle * 30.0
+            caplog.clear()
+            assert await conn.handle_reconnection() is True
+            assert any(
+                r.levelno == logging.INFO and "Connection lost" in r.message
+                for r in caplog.records
+            )
+            conn._on_connection_ready()
+            assert any(
+                r.levelno == logging.INFO and "Connection ready" in r.message
+                for r in caplog.records
+            )
+
+        # 4th disconnect within 300s triggers ONE WARNING and suppresses INFO
+        mono_now = 1090.0
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._flap_suppression_active is True
+        assert conn._suppressed_reconnect_cycles == 1
+        assert any(
+            r.levelno == logging.WARNING
+            and "Frequent disconnections detected" in r.message
+            for r in caplog.records
+        )
+        assert not [r for r in caplog.records if r.levelno == logging.INFO]
+        caplog.clear()
+        conn._on_connection_ready()
+        assert any(
+            r.levelno == logging.DEBUG and "Connection ready" in r.message
+            for r in caplog.records
+        )
+        assert not [r for r in caplog.records if r.levelno == logging.INFO]
+
+        # 5th disconnect while suppressed increments counter and stays DEBUG only
+        mono_now = 1120.0
+        caplog.clear()
+        assert await conn.handle_reconnection() is True
+        assert conn._suppressed_reconnect_cycles == 2
+        assert not [
+            r for r in caplog.records if r.levelno in (logging.INFO, logging.WARNING)
+        ]
+
+        # After > FLAP_LOG_WINDOW_SEC stability, _on_connection_ready restores INFO logging
+        mono_now = 1120.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        caplog.clear()
+        conn._on_connection_ready()
+        assert conn._flap_suppression_active is False
+        assert conn._suppressed_reconnect_cycles == 0
+        assert any(
+            r.levelno == logging.INFO and "Connection ready" in r.message
+            for r in caplog.records
+        )
+
+
+async def test_flapping_repair_issue_creation_and_message_autoclear(
+    hass: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify frequent disconnects create a repair issue once and auto-clear on steady polling."""
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test.samsung_2878.repair"),
+        hass=hass,
+    )
+    ctrl = MagicMock()
+    ctrl.hass = hass
+    ctrl.unique_id = "BC8CCD5B54F6"
+    ctrl.log_prefix = "[5B54F6]"
+    ctrl.config = {"name": "Living Room AC"}
+    ctrl.name = "Fallback Name"
+    ctrl.request_refresh_callback = None
+    conn._controller = ctrl
+    conn._initial_connection_done = True
+    conn._is_available = True
+
+    mono_now = 2000.0
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
+        patch.object(
+            conn,
+            "_check_network_reachability",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(
+            conn,
+            "_establish_connection_and_handshake",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_issue"
+        ) as mock_create,
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+        patch.object(conn, "_parse_and_update_state", return_value=(False, True, {})),
+    ):
+        for cycle in range(FLAP_LOG_BURST_LIMIT):
+            mono_now = 2000.0 + cycle * 30.0
+            assert await conn.handle_reconnection() is True
+            conn._on_connection_ready()
+        mock_create.assert_not_called()
+
+        # 4th disconnect within 300s creates repair issue once
+        mono_now = 2090.0
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert await conn.handle_reconnection() is True
+        assert conn._flapping_repair_created is True
+        mock_create.assert_called_once_with(
+            hass,
+            DOMAIN,
+            "samsung_2878_flapping_BC8CCD5B54F6",
+            is_fixable=False,
+            is_persistent=False,
+            severity=IssueSeverity.WARNING,
+            translation_key=ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
+            translation_placeholders={
+                "device_name": "Living Room AC",
+                "ip_address": "192.168.0.101",
+                "domain_s1": "s1.samsungsmartappliance.com",
+                "domain_www": "www.samsungsmartappliance.com",
+            },
+            learn_more_url=CLOUD_SHUTDOWN_LEARN_MORE_URL,
+        )
+        assert any(
+            "Created repair issue 'samsung_2878_flapping_BC8CCD5B54F6'" in r.message
+            for r in caplog.records
+        )
+
+        # 5th disconnect does not recreate the issue; still active before window elapses
+        mono_now = 2120.0
+        conn._is_available = True
+        assert await conn.handle_reconnection() is True
+        assert mock_create.call_count == 1
+        await conn._handle_message("<Update/>")
+        mock_delete.assert_not_called()
+
+        # Once quiet > FLAP_LOG_WINDOW_SEC, steady _handle_message traffic auto-clears it
+        mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        await conn._handle_message("<Update/>")
+        mock_delete.assert_called_once_with(
+            hass, DOMAIN, "samsung_2878_flapping_BC8CCD5B54F6"
+        )
+        assert conn._flapping_repair_created is False
+        assert conn._flap_suppression_active is False
+
+
+async def test_flapping_repair_issue_ready_clear_stop_and_guards(
+    hass: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify _on_connection_ready / stop_listening clear, name resolution, and error guards."""
+    conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "AA:BB:CC:11:22:33",
+            CONF_IP_ADDRESS: "192.168.0.150",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test.samsung_2878.repair_guards"),
+    )
+
+    # 1. No hass -> create returns False, delete returns safely
+    assert conn._try_create_flapping_repair_issue() is False
+    conn._try_delete_flapping_repair_issue()
+
+    # 2. Device name resolution fallbacks
+    assert conn._flapping_repair_device_name() == "Samsung AC AABBCC112233"
+
+    class _CtrlWithName:
+        hass = None
+        unique_id = "uid.dot 1"
+        log_prefix = "[uid]"
+        config = None
+        name = "Bedroom AC"
+
+    conn._controller = _CtrlWithName()
+    assert conn._flapping_repair_device_name() == "Bedroom AC"
+    assert conn._flapping_repair_issue_id() == "samsung_2878_flapping_uid_dot_1"
+
+    # 3. Exceptions in async_create_issue / async_delete_issue are caught safely
+    conn._hass = hass
+    with patch(
+        "custom_components.climate_ip.samsung_2878.async_create_issue",
+        side_effect=RuntimeError("registry error"),
+    ):
+        assert conn._try_create_flapping_repair_issue() is False
+
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue",
+            side_effect=RuntimeError("delete error"),
+        ),
+        caplog.at_level(logging.DEBUG),
+    ):
+        conn._try_delete_flapping_repair_issue()
+    assert any("Failed to clear repair issue" in r.message for r in caplog.records)
+
+    # 4. _on_connection_ready clears repair issue once stability window expires
+    conn._disconnect_log_times.append(100.0)
+    conn._flap_suppression_active = True
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            return_value=100.0 + FLAP_LOG_WINDOW_SEC + 5.0,
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+    ):
+        conn._on_connection_ready()
+    mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
+    assert conn._flapping_repair_created is False
+
+    # 5. stop_listening clears active repair issue on teardown
+    conn._flapping_repair_created = True
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_delete_issue"
+        ) as mock_delete,
+        patch.object(conn, "_close_connection", new_callable=AsyncMock),
+    ):
+        await conn.stop_listening()
+    mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
+    assert conn._flapping_repair_created is False

@@ -3,10 +3,16 @@
 This file defines the Home Assistant sensor entities, adapted for DataUpdateCoordinator.
 """
 
+from decimal import Decimal
 import logging
+import math
 
 from homeassistant import const
-from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorEntityDescription,
+    SensorStateClass,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -85,7 +91,7 @@ async def async_setup_entry(
         async_add_entities(entities_to_add)
 
 
-class ClimateIpSensor(SamsungClimateEntity, SensorEntity):
+class ClimateIpSensor(SamsungClimateEntity, RestoreSensor):
     """Representation of a Climate IP sensor defined by YAML."""
 
     _attr_native_value: str | float | None
@@ -106,10 +112,50 @@ class ClimateIpSensor(SamsungClimateEntity, SensorEntity):
         # "Device Name ▸ EntityDescription Name" without double-prefixing.
         self._attr_has_entity_name = True
         self._attr_native_value = None
+        self._last_positive_total: float | None = None
         self._attr_unique_id = f"{coordinator.unique_id}_{description.key}"
 
         # Ensure initial state from coordinator to prevent being unavailable on startup.
         self._sync_data_from_coordinator()
+
+    async def async_added_to_hass(self) -> None:
+        """Restore previous watermark for total_increasing sensors across restarts."""
+        await super().async_added_to_hass()
+        if self.entity_description.state_class != SensorStateClass.TOTAL_INCREASING:
+            return
+
+        last_sensor_data = await self.async_get_last_sensor_data()
+        if last_sensor_data is None:
+            return
+
+        native_val = last_sensor_data.native_value
+        if not isinstance(native_val, (int, float, Decimal, str)) or isinstance(
+            native_val, bool
+        ):
+            return
+
+        try:
+            restored_val = float(native_val)
+        except ValueError, TypeError:
+            return
+
+        if not math.isfinite(restored_val) or restored_val <= 0.0:
+            return
+
+        if (
+            self._last_positive_total is None
+            or restored_val > self._last_positive_total
+        ):
+            self._last_positive_total = restored_val
+
+        if self._attr_native_value == 0.0:
+            _LOGGER.debug(
+                "%s Suppressing startup zero reading for total_increasing sensor '%s' (restored watermark: %s)",
+                self.log_prefix,
+                self.entity_description.key,
+                restored_val,
+            )  # pragma: no mutate
+            self._attr_native_value = None
 
     @property
     def log_prefix(self) -> str:
@@ -144,7 +190,7 @@ class ClimateIpSensor(SamsungClimateEntity, SensorEntity):
 
     def _update_state(self) -> None:
         """Update the state of the sensor from the coordinator data."""
-        value = self.coordinator.controller.get_property(self.entity_description.key)
+        value = self._property.value
 
         if value is None or value == const.STATE_UNKNOWN:
             self._attr_native_value = None
@@ -157,10 +203,47 @@ class ClimateIpSensor(SamsungClimateEntity, SensorEntity):
             self._attr_native_value = str(value)
         else:
             try:
-                self._attr_native_value = float(value)
+                parsed_value = float(value)
             except ValueError, TypeError:
                 self._attr_native_value = None
                 msg = "%s Could not parse sensor value for %s: %s"  # pragma: no mutate
                 _LOGGER.warning(
                     msg, self.log_prefix, self.entity_description.key, value
                 )  # pragma: no mutate
+                return
+
+            if not math.isfinite(parsed_value):
+                self._attr_native_value = None
+                _LOGGER.warning(
+                    "%s Ignoring non-finite sensor value for %s: %s",
+                    self.log_prefix,
+                    self.entity_description.key,
+                    value,
+                )  # pragma: no mutate
+                return
+
+            if self.entity_description.state_class == SensorStateClass.TOTAL_INCREASING:
+                if parsed_value < 0.0:
+                    _LOGGER.debug(
+                        "%s Ignoring negative reading %s for total_increasing sensor '%s'",
+                        self.log_prefix,
+                        parsed_value,
+                        self.entity_description.key,
+                    )  # pragma: no mutate
+                    return
+                if (
+                    parsed_value == 0.0
+                    and self._last_positive_total is not None
+                    and self._last_positive_total > 0.0
+                ):
+                    _LOGGER.debug(
+                        "%s Ignoring transient zero reading for total_increasing sensor '%s' (last valid: %s)",
+                        self.log_prefix,
+                        self.entity_description.key,
+                        self._last_positive_total,
+                    )  # pragma: no mutate
+                    return
+                if parsed_value > 0.0:
+                    self._last_positive_total = parsed_value
+
+            self._attr_native_value = parsed_value

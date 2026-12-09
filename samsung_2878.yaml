@@ -170,7 +170,12 @@ device:
     used_power:
       type: number
       name: "Electrical Consumption"
-      status_template: '{{ (device_state.get("AC_ADD2_USEDPOWER", 0) | float(0)) / 10 }}'
+      status_template: >-
+        {% set raw = device_state.get("AC_ADD2_USEDPOWER", 0) | float(0) %}
+        {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
+        {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
+        {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
+        {% if raw == 0 and boot_zero %}None{% else %}{{ raw / 10 }}{% endif %}
       # Home Assistant metadata
       device_class: "energy"
       unit_of_measurement: "kWh"
@@ -189,7 +194,12 @@ device:
     used_power:
       type: number
       name: "Electrical Consumption"
-      status_template: '{{ (device_state.get("AC_ADD2_USEDPOWER", 0) | float(0)) / 10 }}'
+      status_template: >-
+        {% set raw = device_state.get("AC_ADD2_USEDPOWER", 0) | float(0) %}
+        {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
+        {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
+        {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
+        {% if raw == 0 and boot_zero %}None{% else %}{{ raw / 10 }}{% endif %}
       # Home Assistant metadata
       device_class: "energy"
       unit_of_measurement: "kWh"
@@ -212,7 +222,12 @@ device:
       entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_USEDTIME | float(0)) / 60
       # Converts minutes to hours.
-      status_template: '{{ (device_state.get("AC_ADD2_USEDTIME", 0) | float(0)) / 60 | round(2) }}'
+      status_template: >-
+        {% set raw = device_state.get("AC_ADD2_USEDTIME", 0) | float(0) %}
+        {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
+        {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
+        {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
+        {% if raw == 0 and boot_zero %}None{% else %}{{ (raw / 60) | round(2) }}{% endif %}
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
@@ -224,7 +239,12 @@ device:
       name: "Filter Usage Time"
       entity_category: diagnostic
       # Logic: (device_state.AC_ADD2_FILTER_USE_TIME | float(0)) / 10
-      status_template: '{{ (device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0)) / 10 | round(1) }}'
+      status_template: >-
+        {% set raw = device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0) %}
+        {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
+        {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
+        {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
+        {% if raw == 0 and boot_zero %}None{% else %}{{ (raw / 10) | round(1) }}{% endif %}
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
@@ -259,28 +279,28 @@ device:
       type: string
       name: "Split version"
       entity_category: diagnostic
-      status_template: "{{ device_state.AC_ADD2_PANEL_VERSION }}"
+      status_template: '{% set v = device_state.get("AC_ADD2_PANEL_VERSION", "") | string | trim %}{{ v if v and (v | replace("0", "")) != "" else None }}'
       validation_template: '{% if "AC_ADD2_PANEL_VERSION" in device_state %}valid{% endif %}'
 
     external_unit_version:
       type: string
       name: "External unit version"
       entity_category: diagnostic
-      status_template: "{{ device_state.AC_ADD2_OUT_VERSION }}"
+      status_template: '{% set v = device_state.get("AC_ADD2_OUT_VERSION", "") | string | trim %}{{ v if v and (v | replace("0", "")) != "" else None }}'
       validation_template: '{% if "AC_ADD2_OUT_VERSION" in device_state %}valid{% endif %}'
 
     auto_clean:
       type: string
       name: "Auto Clean"
-      status_template: '{{ device_state.AC_ADD_AUTOCLEAN }}'
+      status_template: '{{ device_state.AC_ADD_AUTOCLEAN | lower }}'
       device_class: "enum"
-      options: ["On", "Off"]
+      options: ["on", "off"]
       validation_template: '{% if "AC_ADD_AUTOCLEAN" in device_state %}valid{% endif %}'
 
     purify:
       type: string
       name: "Purify"
-      status_template: '{{ device_state.AC_ADD_SPI }}'
+      status_template: '{{ device_state.AC_ADD_SPI | lower }}'
       device_class: "enum"
-      options: ["On", "Off"]
+      options: ["on", "off"]
       validation_template: '{% if "AC_ADD_SPI" in device_state %}valid{% endif %}'

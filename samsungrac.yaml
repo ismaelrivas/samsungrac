@@ -225,12 +225,12 @@ device:
         {% if 'Mode' in device_state and 'options' in device_state['Mode'] -%}
           {% for option in device_state['Mode']['options'] -%}
             {% if 'FilterCleanAlarm_' in (option | string) -%}
-              {% if option.split('_')[1] != '0' %}On{% else %}Off{% endif %}
+              {% if option.split('_')[1] != '0' %}on{% else %}off{% endif %}
             {%- endif %}
           {%- endfor %}
         {%- endif %}
       device_class: "enum"
-      options: ["On", "Off"]
+      options: ["on", "off"]
       validation_template: "{% if 'Mode' in device_state and 'options' in device_state['Mode'] and 'FilterCleanAlarm_' in (device_state['Mode']['options'] | string) %}valid{% endif %}"
 
     filter_time:

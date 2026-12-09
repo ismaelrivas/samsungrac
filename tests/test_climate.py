@@ -38,7 +38,7 @@ from custom_components.climate_ip.exceptions import (
     RetryNextAttempt,
     TokenAcquisitionError,
 )
-from homeassistant.components.climate import ClimateEntityDescription
+from homeassistant.components.climate import ClimateEntity, ClimateEntityDescription
 from homeassistant.components.climate.const import (
     ATTR_FAN_MODE,
     ATTR_HVAC_MODE,
@@ -638,12 +638,26 @@ def test_climate_hvac_modes_append_off_and_temp_unit(
     assert type(base_climate_entity.hvac_mode) is HVACMode
     assert base_climate_entity.hvac_mode is HVACMode.COOL
 
-    # Verify temperature_unit L281
+    # Verify native_temperature_unit and native temperature properties
     assert (
-        base_climate_entity.temperature_unit
+        base_climate_entity.native_temperature_unit
         == base_climate_entity.hass.config.units.temperature_unit
     )
-    assert base_climate_entity.temperature_unit == "°C"
+    assert base_climate_entity.native_temperature_unit == "°C"
+
+    base_climate_entity.coordinator.data.current_temperature = 23.5
+    base_climate_entity.coordinator.data.target_temperature = 21.0
+    assert base_climate_entity.native_current_temperature == 23.5
+    assert base_climate_entity.native_target_temperature == 21.0
+
+    # Verify hvac_action uses native_current_temperature / native_target_temperature
+    base_climate_entity.coordinator.data.hvac_mode = HVACMode.COOL
+    assert base_climate_entity.hvac_action == HVACAction.COOLING
+
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        assert base_climate_entity.temperature_unit == "°C"
+        assert base_climate_entity.current_temperature == 23.5
+        assert base_climate_entity.target_temperature == 21.0
 
     # Verify coordinator.data is None dynamic fallbacks
     base_climate_entity.coordinator.data = None
@@ -652,8 +666,11 @@ def test_climate_hvac_modes_append_off_and_temp_unit(
     assert base_climate_entity.swing_modes == []
     assert base_climate_entity.preset_modes == []
     assert base_climate_entity.hvac_mode is None
-    assert base_climate_entity.current_temperature is None
-    assert base_climate_entity.target_temperature is None
+    assert base_climate_entity.native_current_temperature is None
+    assert base_climate_entity.native_target_temperature is None
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        assert base_climate_entity.current_temperature is None
+        assert base_climate_entity.target_temperature is None
     assert base_climate_entity.fan_mode is None
     assert base_climate_entity.swing_mode is None
     assert base_climate_entity.preset_mode is None
