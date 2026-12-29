@@ -15,7 +15,9 @@ from custom_components.climate_ip.const import (
     CONFIG_DEVICE_CONNECTION_TEMPLATE,
     CONFIG_DEVICE_NAME,
     CONFIG_DEVICE_OPERATION_NUMBER_MAX,
+    CONFIG_DEVICE_OPERATION_NUMBER_MAX_TEMPLATE,
     CONFIG_DEVICE_OPERATION_NUMBER_MIN,
+    CONFIG_DEVICE_OPERATION_NUMBER_MIN_TEMPLATE,
     CONFIG_DEVICE_OPERATION_TEMP_UNIT_TEMPLATE,
     CONFIG_DEVICE_OPERATION_VALUE,
     CONFIG_DEVICE_OPERATION_VALUES,
@@ -1837,3 +1839,80 @@ async def test_temperature_operation_state_calculation_and_async_update() -> Non
     assert exc_info.value.translation_domain == DOMAIN
     assert exc_info.value.translation_key == ERR_TEMPLATE_RENDER_FAILED
     assert exc_info.value.translation_placeholders["property"] == "test_temp"
+
+
+async def test_temperature_operation_dynamic_bounds_and_unit_clamping() -> None:
+    """Verify empty unit_template preservation, min/max_template evaluation, and device-unit clamping."""
+    ctrl = _StubController()
+    op = TemperatureOperation("temperature", _StubConnection(), ctrl)
+    assert (
+        op.load_from_yaml(
+            {
+                CONFIG_TYPE: PROPERTY_TYPE_TEMP,
+                CONFIG_DEVICE_OPERATION_NUMBER_MIN: 8,
+                CONFIG_DEVICE_OPERATION_NUMBER_MAX: 30,
+                CONFIG_DEVICE_OPERATION_TEMP_UNIT_TEMPLATE: (
+                    '{% if "use_f" in device_state %}'
+                    '{{ "°F" if device_state.use_f else "°C" }}'
+                    "{% endif %}"
+                ),
+                CONFIG_DEVICE_OPERATION_NUMBER_MIN_TEMPLATE: (
+                    '{{ 60 if device_unit == "°F" else 8 }}'
+                ),
+                CONFIG_DEVICE_OPERATION_NUMBER_MAX_TEMPLATE: (
+                    '{{ 86 if device_unit == "°F" else 30 }}'
+                ),
+                CONFIG_DEVICE_STATUS_TEMPLATE: (
+                    '{{ device_state.setpoint }}{{ "" if device_unit else "" }}'
+                ),
+            }
+        )
+        is True
+    )
+    op._status_template = Template("{{ device_state.setpoint }}", ctrl.hass)
+
+    # 1. Empty unit_template render preserves preconfigured _device_unit (Fahrenheit)
+    op.set_device_unit(UnitOfTemperature.FAHRENHEIT)
+    op.set_hass_unit(UnitOfTemperature.CELSIUS)
+    assert op.calculate_value_from_state({"setpoint": "68"}) == 20.0
+    assert await op.async_update_state({"setpoint": "68"}) == 20.0
+    assert op._device_unit == UnitOfTemperature.FAHRENHEIT
+    assert op._min == 60.0
+    assert op._max == 86.0
+
+    # 2. convert_hass_to_dev converts hass->device BEFORE clamping to device bounds [60, 86]
+    assert op.convert_hass_to_dev(20.0) == 68.0
+    assert op.convert_hass_to_dev(0.0) == 60.0
+    assert op.convert_hass_to_dev(40.0) == 86.0
+
+    # 3. Switching dynamically to Celsius updates _device_unit and [8, 30] bounds
+    assert await op.async_update_state({"use_f": False, "setpoint": "22"}) == 22.0
+    assert op._device_unit == UnitOfTemperature.CELSIUS
+    assert op._min == 8.0
+    assert op._max == 30.0
+    assert op.convert_hass_to_dev(5.0) == 8.0
+    assert op.convert_hass_to_dev(35.0) == 30.0
+
+    # 4. Fahrenheit HA + Fahrenheit device with clamping
+    op.set_hass_unit(UnitOfTemperature.FAHRENHEIT)
+    assert await op.async_update_state({"use_f": True, "setpoint": "72"}) == 72.0
+    assert op.convert_hass_to_dev(55.0) == 60.0
+    assert op.convert_hass_to_dev(90.0) == 86.0
+
+    # 5. Empty/None boundary templates keep existing bounds safely
+    op._min_template = Template("", ctrl.hass)
+    op._max_template = Template("{{ None }}", ctrl.hass)
+    await op.async_update_state({"use_f": True, "setpoint": "72"})
+    assert op._min == 60.0
+    assert op._max == 86.0
+
+    # 6. Invalid boundary template outputs raise HomeAssistantError
+    for bad_tmpl in ("{{ 1 / 0 }}", "{{ True }}", "{{ 'bad_float' }}"):
+        op._min_template = Template(bad_tmpl, ctrl.hass)
+        with pytest.raises(
+            HomeAssistantError, match="Could not render boundary template"
+        ) as err_info:
+            await op.async_update_state({"use_f": True, "setpoint": "72"})
+        assert err_info.value.translation_domain == DOMAIN
+        assert err_info.value.translation_key == ERR_TEMPLATE_RENDER_FAILED
+        assert err_info.value.translation_placeholders["property"] == "temperature"

@@ -11,8 +11,10 @@ import ssl  # noqa: F401
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import (
+    DISCOVERY_SOURCES,
     SOURCE_REAUTH,
     SOURCE_RECONFIGURE,
+    SOURCE_USER,
     ConfigEntry,
     ConfigFlowResult,
 )
@@ -132,6 +134,92 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
         """Send quick TCP SYN packets to force the OS to populate its ARP cache."""
         await helpers.async_force_arp_update(ip_address)
 
+    def _resolve_existing_unique_id_for_mac(self, normalized_mac: str) -> str:
+        """Align normalized MAC with an existing entry's unique_id (including ignored/colon MACs)."""
+        if getattr(self, "hass", None) is None:
+            return normalized_mac
+        entries: Any = self._async_current_entries(include_ignore=True)
+        if not isinstance(entries, (list, tuple)):
+            return normalized_mac
+
+        for entry in entries:
+            existing_uid = getattr(entry, "unique_id", None)
+            if (
+                isinstance(existing_uid, str)
+                and existing_uid
+                and existing_uid.replace(":", "").replace("-", "").upper()
+                == normalized_mac
+            ):
+                return existing_uid
+        return normalized_mac
+
+    def _iter_matching_in_progress(self, unique_id: str) -> list[dict[str, Any]]:
+        """Return in-progress flows matching unique_id or normalized MAC."""
+        if getattr(self, "hass", None) is None:
+            return []
+        in_progress: Any = self._async_in_progress(include_uninitialized=True)
+        if not isinstance(in_progress, (list, tuple)):
+            return []
+
+        target_ids: set[str] = {
+            unique_id,
+            unique_id.replace(":", "").replace("-", "").upper(),
+        }
+        mac_val = self.flow_data.get(CONF_MAC)
+        if isinstance(mac_val, str) and mac_val:
+            target_ids.add(mac_val.replace(":", "").replace("-", "").upper())
+
+        matches: list[dict[str, Any]] = []
+        for flow in in_progress:
+            if not isinstance(flow, dict):
+                continue
+            ctx = flow.get("context")
+            if not isinstance(ctx, dict):
+                continue
+            p_uid = ctx.get("unique_id")
+            if not isinstance(p_uid, str) or not p_uid:
+                continue
+            if (
+                p_uid in target_ids
+                or p_uid.replace(":", "").replace("-", "").upper() in target_ids
+            ):
+                matches.append(dict(flow))
+        return matches
+
+    async def _async_set_unique_id_for_flow(self, unique_id: str) -> ConfigEntry | None:
+        """Set unique_id, allowing SOURCE_USER/reauth/reconfigure to bypass passive discovery locks."""
+        source = getattr(self, "source", None)
+        if source == SOURCE_USER:
+            matching = self._iter_matching_in_progress(unique_id)
+            has_passive = any(
+                f["context"].get("source") in DISCOVERY_SOURCES for f in matching
+            )
+            has_blocking = any(
+                f["context"].get("source") not in (*DISCOVERY_SOURCES, SOURCE_REAUTH)
+                for f in matching
+            )
+            if has_passive and not has_blocking:
+                return await self.async_set_unique_id(
+                    unique_id, raise_on_progress=False
+                )
+        elif self.reauth_entry is not None or source == SOURCE_RECONFIGURE:
+            matching = self._iter_matching_in_progress(unique_id)
+            if any(f["context"].get("source") in DISCOVERY_SOURCES for f in matching):
+                return await self.async_set_unique_id(
+                    unique_id, raise_on_progress=False
+                )
+        return await self.async_set_unique_id(unique_id)
+
+    def _abort_matching_passive_discoveries(self, unique_id: str) -> None:
+        """Abort pending passive discovery flows consumed by a completed manual setup."""
+        if getattr(self, "source", None) != SOURCE_USER:
+            return
+        for progress_flow in self._iter_matching_in_progress(unique_id):
+            if progress_flow["context"].get("source") in DISCOVERY_SOURCES:
+                flow_id = progress_flow.get("flow_id")
+                if isinstance(flow_id, str) and flow_id:
+                    self.hass.config_entries.flow.async_abort(flow_id)
+
     async def _async_resolve_mac_and_set_unique_id(
         self, ip_address: str, mac_address: str | None
     ) -> str | None:
@@ -163,7 +251,12 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                 )  # pragma: no mutate
                 return "mac_resolve_failed"
 
-        await self.async_set_unique_id(str(self.flow_data[CONF_MAC]))
+        normalized_mac = str(self.flow_data[CONF_MAC])
+        candidate_uid = self._resolve_existing_unique_id_for_mac(normalized_mac)
+        if candidate_uid != normalized_mac:
+            self.flow_data["unique_id"] = candidate_uid
+
+        await self._async_set_unique_id_for_flow(candidate_uid)
         if self.reauth_entry is None:
             if getattr(self, "source", None) != SOURCE_RECONFIGURE:
                 self._abort_if_unique_id_configured()
@@ -583,6 +676,13 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                     data=self.flow_data,
                     reason="reauth_successful",
                 )
+            self._abort_matching_passive_discoveries(
+                str(
+                    self.flow_data.get("unique_id")
+                    or self.flow_data.get(CONF_MAC)
+                    or ""
+                )
+            )
             return self.async_create_entry(
                 title=f"IntesisBox ({ip_addr})",
                 data=self.flow_data,
@@ -611,7 +711,8 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                 return self.async_show_form(
                     step_id=step_id_err, data_schema=schema_err, errors=errors
                 )
-            self.flow_data[CONF_TOKEN] = safe_token  # pragma: no mutate
+            self.flow_data[CONF_TOKEN] = safe_token
+            self.flow_data["_token_acquired"] = True  # pragma: no mutate
 
         device_type = self.flow_data.get(CONF_DEVICE_TYPE)
         if device_type:
@@ -666,7 +767,7 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                     return self.async_abort(reason="no_mac_address_found")
 
             self.flow_data["unique_id"] = unique_id
-            await self.async_set_unique_id(unique_id)
+            await self._async_set_unique_id_for_flow(unique_id)
             if self.reauth_entry is None:
                 self._abort_if_unique_id_configured()
             return await self._create_entry()
@@ -848,6 +949,7 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
                 return self.async_show_progress_done(next_step_id="handle_error")
 
             self.flow_data[CONF_TOKEN] = safe_token
+            self.flow_data["_token_acquired"] = True
 
             if self.flow_data.get(CONF_DEVICE_TYPE) == DEVICE_TYPE_SAMSUNG_2878:
                 # fmt: off
@@ -879,9 +981,16 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             dev_id = self.flow_data.get("device_id")
             if dev_type != DEVICE_TYPE_SAMSUNG_2878 and not dev_id:
                 return self.async_show_progress_done(next_step_id="discover_uuid")
+            if (
+                self.flow_data.get("_token_acquired")
+                and self.reauth_entry is None
+                and getattr(self, "source", None) != SOURCE_RECONFIGURE
+            ):
+                return self.async_show_progress_done(next_step_id="save_token")
             return self.async_show_progress_done(next_step_id="create_entry")
 
         self.flow_data.pop(CONF_TOKEN, None)
+        self.flow_data.pop("_token_acquired", None)
         err_raw = result.get("error")
         self.flow_data["error_key"] = str(err_raw) if err_raw else "cannot_connect"
         return self.async_show_progress_done(next_step_id="handle_error")
@@ -951,8 +1060,32 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             errors=errors,
         )
 
+    async def async_step_save_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Display the freshly acquired token so the user can save it."""
+        if user_input is not None:
+            self.flow_data.pop("_token_acquired", None)
+            return await self._create_entry()
+
+        return self.async_show_form(
+            step_id="save_token",
+            last_step=True,
+            description_placeholders={
+                "ip_address": str(self.flow_data.get(CONF_IP_ADDRESS, "")),
+                "token": str(self.flow_data.get(CONF_TOKEN, "")),
+            },
+        )
+
     async def _create_entry(self) -> ConfigFlowResult:
         """Create the config entry and finish the flow."""
+        if (
+            self.flow_data.get("_token_acquired")
+            and self.reauth_entry is None
+            and getattr(self, "source", None) != SOURCE_RECONFIGURE
+        ):
+            return await self.async_step_save_token()
+
         device_type = self.flow_data[CONF_DEVICE_TYPE]
 
         uid_data = str(self.flow_data.get("unique_id", ""))
@@ -974,7 +1107,7 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             else:
                 return self.async_abort(reason="no_mac_address_found")
 
-        await self.async_set_unique_id(final_unique_id)
+        await self._async_set_unique_id_for_flow(final_unique_id)
         if (
             self.reauth_entry is None
             and getattr(self, "source", None) != SOURCE_RECONFIGURE
@@ -996,7 +1129,11 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
         ):
             title = f"{title} ({final_unique_id})"
 
-        transient_keys = (CONF_DISCOVERED_DEVICES, CONF_SELECTED_DEVICES)
+        transient_keys = (
+            CONF_DISCOVERED_DEVICES,
+            CONF_SELECTED_DEVICES,
+            "_token_acquired",
+        )
 
         if self.reauth_entry is not None:
             await self._async_abort_if_unique_id_mismatch_for_entry(
@@ -1039,6 +1176,7 @@ class ConfigFlowHelpersMixin(_FlowMixinBase):
             if dev_id in ("0", "main", "", "None"):
                 del entry_data[CONF_DEVICE_ID]
 
+        self._abort_matching_passive_discoveries(final_unique_id)
         return self.async_create_entry(title=title, data=entry_data)
 
     async def _async_process_reconfigure_input(

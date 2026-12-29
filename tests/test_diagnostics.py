@@ -12,9 +12,11 @@ from custom_components.climate_ip.diagnostics import (
     TO_REDACT,
     _deep_redact_substrings,
     _extract_controller_diagnostics,
+    _extract_decoded_option_code,
     _extract_raw_device_state,
     _get_mac_threat_patterns,
     async_get_config_entry_diagnostics,
+    decode_option_code,
 )
 from homeassistant.const import CONF_MAC
 
@@ -122,7 +124,7 @@ def test_get_mac_threat_patterns_boundaries_and_fallbacks() -> None:
 
 
 def test_deep_redact_substrings_sort_and_replacement() -> None:
-    """Test length-descending sort order, case insensitivity, empty patterns, and multiple occurrences."""
+    """Test length-descending sort, case insensitivity, empty patterns, multiple occurrences, and nested containers."""
     # Longer pattern ("AX") must be replaced before shorter ("X")
     assert _deep_redact_substrings("AX", {"X", "AX"}) == "**REDACTED**"
     assert (
@@ -153,17 +155,14 @@ def test_deep_redact_substrings_sort_and_replacement() -> None:
     # Empty threat_patterns set returns original value immediately
     assert _deep_redact_substrings("unmodified text", set()) == "unmodified text"
 
-
-def test_deep_redact_substrings_nested_containers() -> None:
-    """Test deep redaction recursion across dicts, lists, tuples, and scalar pass-through."""
+    # Deep redaction recursion across dicts, lists, tuples, and scalar pass-through
     payload = {
         "dict_key": {"secret_field": "my_secret_token", "safe_int": 42},
         "list_items": ["item with my_secret_token", 3.14, True, None],
         "tuple_items": ("tuple_secret: my_secret_token", False),
         "scalar_pass": 100,
     }
-    threats = {"my_secret_token"}
-    redacted = _deep_redact_substrings(payload, threats)
+    redacted = _deep_redact_substrings(payload, {"my_secret_token"})
 
     assert redacted["dict_key"]["secret_field"] == "**REDACTED**"
     assert redacted["dict_key"]["safe_int"] == 42
@@ -247,33 +246,6 @@ def test_extract_raw_device_state_hierarchy() -> None:
     assert _extract_raw_device_state(coord_none) == {}
 
 
-async def test_diagnostics_entry_fields_and_sensitive_redaction(mock_hass, mock_entry):
-    """Test top-level dictionary structure and comprehensive redaction of TO_REDACT keys."""
-    # Populate mock_entry.data with all sensitive keys in TO_REDACT
-    for key in TO_REDACT:
-        mock_entry.data[key] = f"secret_value_for_{key}"
-
-    result = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
-
-    # Top-level keys verification
-    assert "entry" in result
-    assert "bootstrapping" in result
-    assert "connection_telemetry" in result
-    assert "raw_device_state" in result
-    assert "network_diagnostics" in result
-
-    # Entry metadata
-    entry_dict = result["entry"]
-    assert entry_dict["domain"] == DOMAIN
-    assert entry_dict["title"] == "Test AC"
-    assert entry_dict["options"] == {"poll_interval": 30}
-    assert entry_dict["unique_id"] == "**REDACTED**"
-
-    # All keys in TO_REDACT must be redacted
-    for key in TO_REDACT:
-        assert entry_dict["data"][key] == "**REDACTED**", f"{key} not redacted"
-
-
 async def test_diagnostics_single_coordinator_full(mock_hass, mock_entry):
     """Test single coordinator diagnostics extraction with full telemetry and bootstrapping."""
     coordinator = MagicMock(spec=SamsungClimateCoordinator)
@@ -296,12 +268,12 @@ async def test_diagnostics_single_coordinator_full(mock_hass, mock_entry):
 
     result = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
 
-    assert result["coordinator_data"] == {"power": "on", "target_temperature": 23.5}
-    assert result["controller_state"] == {"power": "on", "fan_mode": "auto"}
-    assert result["last_poll_response"] == {"raw_voltage": 230}
-    assert result["connection_diagnostics"] == {"ping_ms": 15}
-    assert result["connection_telemetry"] == {"ping_ms": 15}
-    assert result["raw_device_state"] == {
+    assert result.get("coordinator_data") == {"power": "on", "target_temperature": 23.5}
+    assert result.get("controller_state") == {"power": "on", "fan_mode": "auto"}
+    assert result.get("last_poll_response") == {"raw_voltage": 230}
+    assert result.get("connection_diagnostics") == {"ping_ms": 15}
+    assert result.get("connection_telemetry") == {"ping_ms": 15}
+    assert result.get("raw_device_state") == {
         "dev1": {"power": "on", "mac": "**REDACTED**"}
     }
     assert result["bootstrapping"] == {
@@ -373,10 +345,10 @@ async def test_diagnostics_multi_coordinator_full(mock_hass, mock_entry):
     assert "ignored_item" not in result["coordinators"]
 
     u1 = result["coordinators"]["unit_1"]
-    assert u1["coordinator_data"] == {"power": "on", "target_temperature": 21.0}
-    assert u1["controller_state"] == {"power": "on"}
-    assert u1["last_poll_response"] == {"status": "ok"}
-    assert u1["connection_diagnostics"] == {"ping_ms": 8}
+    assert u1.get("coordinator_data") == {"power": "on", "target_temperature": 21.0}
+    assert u1.get("controller_state") == {"power": "on"}
+    assert u1.get("last_poll_response") == {"status": "ok"}
+    assert u1.get("connection_diagnostics") == {"ping_ms": 8}
 
     u2 = result["coordinators"]["unit_2"]
     assert "coordinator_data" not in u2
@@ -390,29 +362,19 @@ async def test_diagnostics_multi_coordinator_full(mock_hass, mock_entry):
         "active_entities": 3,  # 2 + 1
     }
 
+    # Verify multi-coordinator default fallbacks and non-collection entities guard
+    coord_defaults = MagicMock(spec=SamsungClimateCoordinator)
+    coord_defaults.data = None
+    coord_defaults.controller = object()
+    del coord_defaults.discovered_devices_count
+    del coord_defaults.skipped_devices_count
+    coord_defaults.entities = 456
+    mock_entry.runtime_data = {"unit_defaults": coord_defaults}
 
-async def test_diagnostics_multi_coordinator_defaults_and_survivor_kill(
-    mock_hass, mock_entry
-):
-    """Test multi-coordinator default fallbacks and kill Survivor 2 (line 279)."""
-    coord = MagicMock(spec=SamsungClimateCoordinator)
-    coord.data = None
-    coord.controller = object()
-    del coord.discovered_devices_count
-    del coord.skipped_devices_count
-
-    # KILLS SURVIVOR 2: entities is non-None and NOT a list|set|dict (e.g. int 456)
-    # Original: if entities is not None and isinstance(entities, list|set|dict): -> False -> skipped
-    # Mutant: if entities is not None or isinstance(...): -> True -> len(456) -> TypeError
-    coord.entities = 456
-
-    mock_entry.runtime_data = {"unit_1": coord}
-
-    result = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
-
-    assert result["bootstrapping"]["total_devices_discovered"] == 1  # default is 1
-    assert result["bootstrapping"]["skipped_devices_missing_info"] == 0  # default is 0
-    assert result["bootstrapping"]["active_entities"] == 0
+    result_defaults = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+    assert result_defaults["bootstrapping"]["total_devices_discovered"] == 1
+    assert result_defaults["bootstrapping"]["skipped_devices_missing_info"] == 0
+    assert result_defaults["bootstrapping"]["active_entities"] == 0
 
 
 async def test_diagnostics_network_diagnostics_structure_and_reachability(
@@ -444,37 +406,9 @@ async def test_diagnostics_network_diagnostics_structure_and_reachability(
         "status": "alive",
         "privileged_mode": False,
     }
+    assert isinstance(net_diag.get("active_probe"), dict)
     assert net_diag["active_probe"]["is_reachable"] is True
     assert net_diag["active_probe"]["status"] == "alive"
-
-
-async def test_diagnostics_network_diagnostics_no_host(mock_hass):
-    """Test network_diagnostics when no host is configured in data, options, or controller."""
-    entry = MagicMock()
-    entry.entry_id = "test_no_host"
-    entry.data = {}
-    entry.options = {}
-    entry.title = "No Host AC"
-    entry.domain = DOMAIN
-    entry.unique_id = "uid_no_host"
-
-    mock_coord = MagicMock(spec=SamsungClimateCoordinator)
-    mock_coord.data = None
-    mock_coord.devices = {}
-    mock_coord.controller = MagicMock(spec=[])
-    entry.runtime_data = mock_coord
-
-    res = await async_get_config_entry_diagnostics(mock_hass, entry)
-
-    net_diag = res["network_diagnostics"]
-    assert net_diag["active_probe"] == {
-        "is_reachable": None,
-        "status": "no_host_configured",
-    }
-    assert net_diag["last_runtime_check"] == {
-        "is_reachable": None,
-        "status": "not_recorded",
-    }
 
 
 async def test_diagnostics_network_diagnostics_multi_coordinator(mock_hass, mock_entry):
@@ -495,6 +429,7 @@ async def test_diagnostics_network_diagnostics_multi_coordinator(mock_hass, mock
 
     res = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
 
+    assert isinstance(res, dict)
     assert "network_diagnostics" in res
     net_diag = res["network_diagnostics"]
     assert net_diag["last_runtime_check"] == {
@@ -531,7 +466,6 @@ async def test_diagnostics_network_diagnostics_fallback_to_global_registry(
     assert res["network_diagnostics"]["last_runtime_check"] == recorded_diag
 
 
-@pytest.mark.asyncio
 async def test_diagnostics_target_host_resolution_hierarchy(mock_hass, mock_entry):
     """CRITICAL SOLO KILLER: Kill L291, L293, L296-297, L301-311, and L331-332 mutants in diagnostics.py.
 
@@ -633,9 +567,35 @@ async def test_diagnostics_target_host_resolution_hierarchy(mock_hass, mock_entr
         mock_entry.options = {}
         mock_entry.runtime_data = None
         res_no_host = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+        assert isinstance(res_no_host.get("network_diagnostics"), dict)
         assert res_no_host["network_diagnostics"]["active_probe"] == {
             "is_reachable": None,
             "status": "no_host_configured",
+        }
+        assert res_no_host["network_diagnostics"]["last_runtime_check"] == {
+            "is_reachable": None,
+            "status": "not_recorded",
+        }
+
+        # 9b. Single coordinator with bare controller (no host anywhere)
+        bare_coord = MagicMock(spec=SamsungClimateCoordinator)
+        bare_coord.data = None
+        bare_coord.devices = {}
+        bare_coord.controller = MagicMock(spec=[])
+        mock_entry.runtime_data = bare_coord
+        mock_probe.reset_mock()
+        res_no_host_coord = await async_get_config_entry_diagnostics(
+            mock_hass, mock_entry
+        )
+        mock_probe.assert_not_called()
+        assert isinstance(res_no_host_coord.get("network_diagnostics"), dict)
+        assert res_no_host_coord["network_diagnostics"]["active_probe"] == {
+            "is_reachable": None,
+            "status": "no_host_configured",
+        }
+        assert res_no_host_coord["network_diagnostics"]["last_runtime_check"] == {
+            "is_reachable": None,
+            "status": "not_recorded",
         }
 
 
@@ -667,3 +627,185 @@ async def test_diagnostics_deep_redaction_complex_compound(mock_hass, mock_entry
     assert result["entry"]["title"] == "Device **REDACTED**"
     assert result["entry"]["unique_id"] == "**REDACTED**"
     assert result["entry"]["options"]["note"] == "Contact **REDACTED** for help"
+
+    # Comprehensive redaction of all TO_REDACT keys and entry structure
+    mock_entry.data = {key: f"secret_value_for_{key}" for key in TO_REDACT}
+    mock_entry.title = "Test AC"
+    mock_entry.options = {"poll_interval": 30}
+    mock_entry.unique_id = "test_unique_id"
+    mock_entry.runtime_data = "not_a_coordinator"
+
+    res_redacted = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+    assert "entry" in res_redacted
+    assert "bootstrapping" in res_redacted
+    assert "connection_telemetry" in res_redacted
+    assert "raw_device_state" in res_redacted
+    assert "network_diagnostics" in res_redacted
+
+    entry_dict = res_redacted["entry"]
+    assert entry_dict["domain"] == DOMAIN
+    assert entry_dict["title"] == "Test AC"
+    assert entry_dict["options"] == {"poll_interval": 30}
+    assert entry_dict["unique_id"] == "**REDACTED**"
+    for key in TO_REDACT:
+        assert entry_dict["data"].get(key) == "**REDACTED**", f"{key} not redacted"
+
+
+def test_decode_option_code_and_extraction() -> None:
+    """Verify 16-bit AC_ADD2_OPTIONCODE decoding, invalid guards, and payload extraction."""
+    # Real BC8CCD5B54F6 code: 53432 = 8 + 16 + 32 + 128 + 4096 + 16384 + 32768
+    decoded_real = decode_option_code("  53432  ")
+    assert decoded_real == {
+        "raw": 53432,
+        "flags": {
+            "egypt": False,
+            "spi": False,
+            "fahrenheit": False,
+            "turbo_softcool": True,
+            "ecorun_heat": True,
+            "quiet": True,
+            "heater": True,
+            "color_of_wind": True,
+            "cold_area": False,
+            "energy_simulator": False,
+            "lr_swing": False,
+            "humid_sensor": False,
+            "ecorun_cool": True,
+            "dlight_cool": False,
+            "power_consumption": True,
+            "inverter": True,
+        },
+    }
+
+    # Cool-only bit (64) inverts heater flag
+    decoded_cool_only = decode_option_code(64)
+    assert decoded_cool_only is not None
+    assert decoded_cool_only["raw"] == 64
+    assert decoded_cool_only["flags"]["heater"] is False
+
+    # Boundary codes 0 and 65535
+    decoded_zero = decode_option_code(0)
+    assert decoded_zero is not None
+    assert decoded_zero["flags"]["heater"] is True
+    assert all(v is False for k, v in decoded_zero["flags"].items() if k != "heater")
+
+    decoded_all = decode_option_code(65535)
+    assert decoded_all is not None
+    assert decoded_all["flags"]["heater"] is False
+    assert all(v is True for k, v in decoded_all["flags"].items() if k != "heater")
+
+    # Invalid / unsupported option codes return None
+    for bad in (None, True, False, -1, "-5", "NULL", "", "abc"):
+        assert decode_option_code(bad) is None
+
+    # Extraction hierarchy: last_poll -> flat raw_state -> nested raw_state -> None
+    assert _extract_decoded_option_code(
+        {"AC_ADD2_OPTIONCODE": "128"}
+    ) == decode_option_code(128)
+    assert _extract_decoded_option_code(
+        {"AC_ADD2_OPTIONCODE": "NULL"}, {"AC_ADD2_OPTIONCODE": "4"}
+    ) == decode_option_code(4)
+    assert _extract_decoded_option_code(
+        None, {"main": {"AC_ADD2_OPTIONCODE": "2048"}}
+    ) == decode_option_code(2048)
+    assert _extract_decoded_option_code(None, {"main": {"temp": "22"}}) is None
+    assert _extract_decoded_option_code("not_a_dict", None) is None
+
+
+async def test_diagnostics_decoded_option_code_single_and_multi(
+    mock_hass, mock_entry
+) -> None:
+    """Verify decoded_option_code emission for both single and multi-coordinator entries."""
+    expected_53432 = {
+        "raw": 53432,
+        "flags": {
+            "egypt": False,
+            "spi": False,
+            "fahrenheit": False,
+            "turbo_softcool": True,
+            "ecorun_heat": True,
+            "quiet": True,
+            "heater": True,
+            "color_of_wind": True,
+            "cold_area": False,
+            "energy_simulator": False,
+            "lr_swing": False,
+            "humid_sensor": False,
+            "ecorun_cool": True,
+            "dlight_cool": False,
+            "power_consumption": True,
+            "inverter": True,
+        },
+    }
+    expected_32936 = {
+        "raw": 32936,
+        "flags": {
+            "egypt": False,
+            "spi": False,
+            "fahrenheit": False,
+            "turbo_softcool": True,
+            "ecorun_heat": False,
+            "quiet": True,
+            "heater": True,
+            "color_of_wind": True,
+            "cold_area": False,
+            "energy_simulator": False,
+            "lr_swing": False,
+            "humid_sensor": False,
+            "ecorun_cool": False,
+            "dlight_cool": False,
+            "power_consumption": False,
+            "inverter": True,
+        },
+    }
+
+    # 1a. Single coordinator with AC_ADD2_OPTIONCODE in last_poll_data
+    coord_single = MagicMock(spec=SamsungClimateCoordinator)
+    coord_single.data = None
+    coord_single.devices = {}
+    coord_single.controller = MagicMock()
+    coord_single.controller.state_attributes = {}
+    coord_single.controller.last_poll_data = {"AC_ADD2_OPTIONCODE": "53432"}
+    coord_single.controller.connection_diagnostics = {}
+    mock_entry.runtime_data = coord_single
+
+    res_single = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+    assert res_single.get("decoded_option_code") == expected_53432
+
+    # 1b. Single coordinator with AC_ADD2_OPTIONCODE only in raw_state (kills L310 mutmut_49)
+    coord_single_raw = MagicMock(spec=SamsungClimateCoordinator)
+    coord_single_raw.data = None
+    dev_single = MagicMock()
+    dev_single.raw_state = {"AC_ADD2_OPTIONCODE": "32936"}
+    coord_single_raw.devices = {"main": dev_single}
+    coord_single_raw.controller = MagicMock()
+    coord_single_raw.controller.state_attributes = {}
+    coord_single_raw.controller.last_poll_data = None
+    coord_single_raw.controller.connection_diagnostics = {}
+    mock_entry.runtime_data = coord_single_raw
+
+    res_single_raw = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+    assert res_single_raw.get("decoded_option_code") == expected_32936
+
+    # 2. Multi-coordinator dictionary (standard production path for Samsung 2878)
+    coord_2878 = MagicMock(spec=SamsungClimateCoordinator)
+    coord_2878.data = None
+    dev = MagicMock()
+    dev.raw_state = {"AC_ADD2_OPTIONCODE": "32936"}
+    coord_2878.devices = {"main": dev}
+    coord_2878.controller = MagicMock()
+    coord_2878.controller.state_attributes = {}
+    coord_2878.controller.last_poll_data = None
+    coord_2878.controller.connection_diagnostics = {}
+
+    coord_no_opt = MagicMock(spec=SamsungClimateCoordinator)
+    coord_no_opt.data = None
+    coord_no_opt.devices = {}
+    coord_no_opt.controller = MagicMock(spec=[])
+
+    mock_entry.runtime_data = {"unit_1": coord_2878, "unit_2": coord_no_opt}
+    res_multi = await async_get_config_entry_diagnostics(mock_hass, mock_entry)
+    assert (
+        res_multi["coordinators"]["unit_1"].get("decoded_option_code") == expected_32936
+    )
+    assert "decoded_option_code" not in res_multi["coordinators"]["unit_2"]

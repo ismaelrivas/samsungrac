@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import os
 from pathlib import Path
@@ -17,9 +18,13 @@ import pytest
 from custom_components.climate_ip import samsung_2878 as samsung_module
 from custom_components.climate_ip.const import (
     CONF_CERT,
+    CONF_OUTDOOR_TEMP_FORMAT,
     DOMAIN,
     GLOBAL_HTTP_TIMEOUT,
     ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
+    OUTDOOR_TEMP_FORMAT_AUTO,
+    OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET,
+    OUTDOOR_TEMP_FORMAT_FAHRENHEIT,
     PROTOCOL_2878_DPLUG,
     PROTOCOL_2878_DRC,
     PROTOCOL_2878_INVALIDATE,
@@ -37,6 +42,9 @@ from custom_components.climate_ip.samsung_2878 import (
     FLAP_LOG_BURST_LIMIT,
     FLAP_LOG_WINDOW_SEC,
     INITIAL_RECONNECT_DELAY,
+    KEY_DEVICE_CLOCK,
+    KEY_OUTDOOR_TEMP_FORMAT,
+    KEY_PROTOCOL_VERSION,
     MAX_RECONNECT_DELAY,
     MAX_RECONNECT_RETRIES,
     NO_CERT_CIPHERS,
@@ -48,6 +56,7 @@ from custom_components.climate_ip.samsung_2878 import (
     ConnectionConfig,
     ConnectionSamsung2878,
     _create_keepalive_socket,
+    _parse_start_from,
     _resolve_cert_path,
 )
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
@@ -190,6 +199,11 @@ def test_00b_init_properties_and_callbacks() -> None:
     assert conn.is_available is True
     assert conn._initial_connection_done is False
     assert conn._persistent_offline_err_logged is False
+    assert conn._disconnected_since is None
+    assert conn._flap_suppression_active is False
+    assert conn._suppressed_reconnect_cycles == 0
+    assert conn._flapping_repair_created is False
+    assert len(conn._disconnect_log_times) == 0
     assert conn._device_status == {}
     assert isinstance(conn._cmd_queue, asyncio.Queue)
     assert not conn._is_ready.is_set()
@@ -282,13 +296,16 @@ def test_00c_configuration_and_yaml_loading() -> None:
     assert conn._last_successful_config["cipher_name"] == "TEST_CIPHER"
     assert conn._last_successful_config["cert"] == _resolve_cert_path("preferred.pem")
 
-    # Verify stored _ssl_config_2878 takes precedence over preferred_connection
+    # Verify stored _ssl_config_2878 takes precedence over preferred_connection and is copied
     conn._ssl_context_cache[("a", "b", 0)] = MagicMock()
-    conn._config["_ssl_config_2878"] = {
+    stored_cfg = {
         "cert": "stored.pem",
         "cipher_name": "STORED_CIPHER",
     }
+    conn._config["_ssl_config_2878"] = stored_cfg
     conn.update_configuration_from_hass({"ip_address": "1.1.1.1"})
+    assert stored_cfg["cert"] == "stored.pem"
+    assert conn._last_successful_config is not stored_cfg
     assert conn._ssl_context_cache == {}
     assert conn._cfg.port == 2878
     assert conn._last_successful_config == {
@@ -518,20 +535,20 @@ async def test_01b_read_full_response_framing_and_errors(
 
     # Empty EOF -> None and closes connection; Partial + EOF -> decoded and closes
     connection._reader = _FakeStreamReader([b""])
-    assert await connection._read_full_response(timeout_sec=1.0) is None
+    assert await connection._read_full_response(timeout_sec=0.05) is None
     connection._close_connection.assert_awaited_once()
 
     connection._close_connection.reset_mock()
     connection._reader = _FakeStreamReader([b"A", b"B", b""])
-    assert await connection._read_full_response(timeout_sec=1.0) == "AB"
+    assert await connection._read_full_response(timeout_sec=0.05) == "AB"
     connection._close_connection.assert_awaited_once()
 
     # Invalid UTF-8 bytes ignored without crashing
     connection._reader = _FakeStreamReader([b"Valid\xff\xfe", b""])
-    res_utf8 = await connection._read_full_response(timeout_sec=1.0)
+    res_utf8 = await connection._read_full_response(timeout_sec=0.05)
     assert res_utf8 is not None and "Valid" in res_utf8
 
-    # Immediate return on each end marker (second read would explode if loop continued)
+    # Immediate return on each end marker (must stop after first read)
     markers = [
         (f"  {PROTOCOL_2878_DPLUG}\n".encode(), PROTOCOL_2878_DPLUG),
         (b"<Data></Response>\n", "<Data></Response>"),
@@ -539,25 +556,26 @@ async def test_01b_read_full_response_framing_and_errors(
         (b"  <SelfClose/>  \n", "<SelfClose/>"),
     ]
     for frame, expected in markers:
-        connection._reader = _FakeStreamReader([frame, RuntimeError("Must not read")])
-        assert await connection._read_full_response(timeout_sec=1.0) == expected
+        connection._reader = _FakeStreamReader([frame, b"EXTRA"])
+        assert await connection._read_full_response(timeout_sec=0.05) == expected
+        assert len(connection._reader.read_sizes) == 1
 
     # TimeoutError & IncompleteReadError return buffered text (or None when empty)
     connection._reader = _FakeStreamReader([TimeoutError()])
-    assert await connection._read_full_response() is None
+    assert await connection._read_full_response(timeout_sec=0.05) is None
 
     connection._reader = _FakeStreamReader([b"partial_data", TimeoutError()])
-    assert await connection._read_full_response() == "partial_data"
+    assert await connection._read_full_response(timeout_sec=0.05) == "partial_data"
 
     connection._reader = _FakeStreamReader(
         [b"part_inc", asyncio.IncompleteReadError(b"part_inc", None)]
     )
-    assert await connection._read_full_response() == "part_inc"
+    assert await connection._read_full_response(timeout_sec=0.05) == "part_inc"
 
     # OSError closes connection and discards partial buffer (returns None)
     connection._close_connection.reset_mock()
     connection._reader = _FakeStreamReader([b"discarded", OSError("reset")])
-    assert await connection._read_full_response() is None
+    assert await connection._read_full_response(timeout_sec=0.05) is None
     connection._close_connection.assert_awaited_once()
 
 
@@ -592,7 +610,7 @@ async def test_01c_connection_manager_task_and_queue_guards(
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.5)
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
 
     connection._reader.read.assert_called_once_with(8192)
     assert mock_task.cancelled()
@@ -626,7 +644,7 @@ async def test_01c_connection_manager_task_and_queue_guards(
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.5)
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
 
     assert mock_cmd.await_count == 2
     assert mock_cmd.call_args.args[0] is not None
@@ -669,7 +687,7 @@ async def test_01c_connection_manager_task_and_queue_guards(
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.5)
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
 
     mock_cmd_idle.assert_not_called()
     assert idle_q_task.cancelled()
@@ -1283,6 +1301,26 @@ async def test_connect_ssl_tcp_vs_tls_handling(
         assert await connection._connect_ssl() is True
         assert mock_open_rot.await_count == 2
 
+    # 4. All attempts failing with SSLError exhausts strategies and returns False
+    connection._last_successful_config = None
+    connection._cfg.cert = None
+    with (
+        patch("socket.socket"),
+        patch("asyncio.get_running_loop") as mock_loop,
+        patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=ssl.SSLError("bad cipher"),
+        ) as mock_open_all_fail,
+        patch(
+            "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mock_loop.return_value.sock_connect = AsyncMock()
+        assert await connection._connect_ssl() is False
+        assert mock_open_all_fail.await_count == 8
+
 
 async def test_establish_connection_greeting_template_and_auth_errors(
     connection: ConnectionSamsung2878,
@@ -1291,7 +1329,31 @@ async def test_establish_connection_greeting_template_and_auth_errors(
     connection._cfg.host = "192.168.1.50"
     connection._controller = MagicMock()
     connection._controller.hass = MagicMock()
+    connection._controller.on_ssl_config_updated = MagicMock()
+
+    # _commit_negotiated_ssl_config with no staged config is a safe no-op
+    connection._negotiated_ssl_config = None
+    connection._commit_negotiated_ssl_config()
+    connection._controller.on_ssl_config_updated.assert_not_called()
+
+    # _commit_negotiated_ssl_config safely skips callback when controller or callback is None
+    connection._controller = None
+    connection._negotiated_ssl_config = {"cert": None, "cipher_name": "NO_CTRL"}
+    connection._commit_negotiated_ssl_config()
+    assert connection._last_successful_config == {
+        "cert": None,
+        "cipher_name": "NO_CTRL",
+    }
+    assert connection._negotiated_ssl_config is None
+
+    connection._controller = MagicMock()
+    connection._controller.hass = MagicMock()
     connection._controller.on_ssl_config_updated = None
+    connection._negotiated_ssl_config = {"cert": None, "cipher_name": "NO_CB"}
+    connection._commit_negotiated_ssl_config()
+    assert connection._last_successful_config == {"cert": None, "cipher_name": "NO_CB"}
+    assert connection._negotiated_ssl_config is None
+    connection._controller.on_ssl_config_updated = MagicMock()
 
     update_cb = AsyncMock()
     connection.set_update_callback(update_cb)
@@ -1328,6 +1390,12 @@ async def test_establish_connection_greeting_template_and_auth_errors(
         assert await connection._establish_connection_and_handshake() is True
         assert connection._device_status["mode"] == "cool"
         update_cb.assert_not_called()
+        connection._controller.on_ssl_config_updated.assert_called_once()
+
+        # Deferred SSL persistence: failed greeting and InvalidateAccount do NOT overwrite _last_successful_config
+        sentinel_ssl = {"cert": None, "cipher_name": "PREV"}
+        connection._last_successful_config = dict(sentinel_ssl)
+        connection._controller.on_ssl_config_updated.reset_mock()
 
         # Invalid/missing greeting
         for bad_greeting in (None, "", "GARBAGE-HEADER"):
@@ -1336,6 +1404,8 @@ async def test_establish_connection_greeting_template_and_auth_errors(
                 CannotConnect, match="Did not receive expected initial message"
             ):
                 await connection._establish_connection_and_handshake()
+            connection._controller.on_ssl_config_updated.assert_not_called()
+            assert connection._last_successful_config == sentinel_ssl
 
         # Missing template
         connection._connection_init_template = None
@@ -1363,9 +1433,11 @@ async def test_establish_connection_greeting_template_and_auth_errors(
         with pytest.raises(AuthError, match="No response from device"):
             await connection._establish_connection_and_handshake()
 
-        # Session collision (InvalidateAccount in greeting & auth response) -> returns False
+        # Session collision (InvalidateAccount in greeting & auth response) -> returns False without committing SSL
         mock_read.side_effect = [PROTOCOL_2878_INVALIDATE, PROTOCOL_2878_INVALIDATE]
         assert await connection._establish_connection_and_handshake() is False
+        connection._controller.on_ssl_config_updated.assert_not_called()
+        assert connection._last_successful_config == sentinel_ssl
 
         # ErrorCode 301
         mock_read.side_effect = ["DPLUG-1.6", 'ErrorCode="301"']
@@ -1400,9 +1472,20 @@ async def test_establish_connection_greeting_template_and_auth_errors(
 
 async def test_process_command_queue_and_post_connect_status(
     connection: ConnectionSamsung2878,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify _process_command_queue and _post_connect_status_request."""
-    # 1. _process_command_queue success and CannotConnect failure
+    # 1. _process_command_queue skips already-done future, handles success and CannotConnect
+    done_fut: asyncio.Future[bool] = asyncio.Future()
+    done_fut.cancel()
+    q_task_done: asyncio.Future[Any] = asyncio.Future()
+    q_task_done.set_result(('<Request Type="DeviceState"/>\n', done_fut))
+
+    with patch.object(connection, "_write_data", new_callable=AsyncMock) as mock_write:
+        await connection._process_command_queue(q_task_done)  # type: ignore[arg-type]
+        mock_write.assert_not_awaited()
+    assert connection._pending_future is None
+
     fut1: asyncio.Future[bool] = asyncio.Future()
     q_task1: asyncio.Future[Any] = asyncio.Future()
     q_task1.set_result(('<Request Type="Test"/>\n', fut1))
@@ -1418,10 +1501,11 @@ async def test_process_command_queue_and_post_connect_status(
         q_task2: asyncio.Future[Any] = asyncio.Future()
         q_task2.set_result(('<Request Type="Test2"/>\n', fut2))
         await connection._process_command_queue(q_task2)  # type: ignore[arg-type]
+        assert fut2.done()
         assert isinstance(fut2.exception(), CannotConnect)
         assert connection._pending_future is None
 
-    # 2. _post_connect_status_request: success, timeout clearing matching future, generic error
+    # 2. _post_connect_status_request: success, timeout clearing matching future, CannotConnect DEBUG, generic error
     connection._cfg.duid = "TESTDUID"
     resolved_cmds: list[str] = []
 
@@ -1452,6 +1536,25 @@ async def test_process_command_queue_and_post_connect_status(
     ):
         await connection._post_connect_status_request()
     assert connection._pending_future is None
+
+    connection._cmd_queue.put = AsyncMock(side_effect=CannotConnect("closed"))
+    caplog.clear()
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            new_callable=AsyncMock,
+        ),
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+    ):
+        await connection._post_connect_status_request()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Post-reconnection status request aborted" in r.message
+        for r in caplog.records
+    )
 
     connection._cmd_queue.put = AsyncMock(side_effect=RuntimeError("queue error"))
     with patch(
@@ -1554,6 +1657,7 @@ async def test_process_read_queue_and_handle_message(
         return_value=(True, False, None),
     ):
         await connection._process_read_queue(b"")
+    assert ctrl_fut.done()
     assert ctrl_fut.result() is True
     assert connection._pending_future is None
 
@@ -1583,6 +1687,7 @@ async def test_process_read_queue_and_handle_message(
         return_value=(True, False, {"DeviceState": "ok"}),
     ):
         await connection._process_read_queue(b"")
+    assert poll_fut.done()
     assert poll_fut.result() is True
     assert connection._pending_future is None
 
@@ -1597,7 +1702,21 @@ async def test_process_read_queue_and_handle_message(
         return_value=(True, False, {"temp": "21"}),
     ):
         await connection._process_read_queue(b"")
+    assert bare_fut.done()
     assert bare_fut.result() is True
+
+    # 7. _handle_message clears an already-done _pending_future on incoming Update
+    already_done: asyncio.Future[bool] = asyncio.Future()
+    already_done.cancel()
+    connection._pending_future = already_done
+    with patch.object(
+        connection,
+        "_parse_and_update_state",
+        new_callable=AsyncMock,
+        return_value=(False, True, {"AC_FUN_OTEMP": "17.0"}),
+    ):
+        await connection._handle_message("<Update/>")
+    assert connection._pending_future is None
 
 
 def _completed_future(val: bytes) -> asyncio.Future[bytes]:
@@ -1808,6 +1927,18 @@ async def test_check_reachability_and_backoff_calculations(
         mock_sleep.assert_awaited_once_with(41.5)
         assert connection._reconnect_delay == float(MAX_RECONNECT_DELAY)
 
+        # 3. Direct _backoff_after_failure sets _disconnected_since when None and preserves it once set
+        connection._disconnected_since = None
+        connection._reconnect_delay = 5.0
+        mono_now = 500.0
+        mock_sleep.reset_mock()
+        assert await connection._backoff_after_failure(None, jitter=False) is False
+        assert connection._disconnected_since == 500.0
+        mock_sleep.assert_awaited_once_with(5.0)
+        mono_now = 550.0
+        assert await connection._backoff_after_failure(None, jitter=False) is False
+        assert connection._disconnected_since == 500.0
+
 
 async def test_handle_reconnection_exceptions_and_delegation(
     connection: ConnectionSamsung2878,
@@ -1847,6 +1978,7 @@ async def test_handle_reconnection_exceptions_and_delegation(
         connection._pending_future = pending_fut
 
         assert await connection.handle_reconnection() is False
+        assert pending_fut.done()
         assert isinstance(pending_fut.exception(), CannotConnect)
         assert connection._pending_future is None
         assert isinstance(mock_sleep.call_args.args[0], float)
@@ -1878,6 +2010,16 @@ async def test_handle_reconnection_exceptions_and_delegation(
             mock_handshake.return_value = False
             assert await connection.handle_reconnection() is False
             mock_backoff.assert_awaited_once_with("Service")
+
+            mock_backoff.reset_mock()
+            mock_handshake.side_effect = CannotConnect("handshake fail")
+            assert await connection.handle_reconnection() is False
+            mock_backoff.assert_awaited_once_with("Service")
+
+            mock_backoff.reset_mock()
+            mock_handshake.side_effect = AuthError("auth fail")
+            assert await connection.handle_reconnection() is False
+            mock_backoff.assert_awaited_once_with(None)
 
 
 # ============================================================================
@@ -1963,7 +2105,7 @@ async def test_connection_manager_loop_branches(
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.5)
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
 
     assert [c.args[0] for c in mock_proc_read.call_args_list] == [
         b"",
@@ -2010,7 +2152,7 @@ async def test_connection_manager_loop_branches(
         # Set pending_future before OSError iteration via sleep side effect check
         connection._pending_future = None
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.5)
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
 
     mock_proc_cmd.assert_has_awaits([call(fake_q_task), call(fake_q_task)])
     assert fake_r_task.cancelled() is True
@@ -2047,14 +2189,226 @@ async def test_connection_manager_loop_branches(
         contextlib.suppress(asyncio.CancelledError),
     ):
         await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+    assert pending_cmd_fut.done()
     assert isinstance(pending_cmd_fut.exception(), OSError)
     assert connection._pending_future is None
     mock_mgr_uniform.assert_called_once_with(0, 10.0 * 0.2)
     mock_mgr_sleep.assert_has_awaits([call(2), call(11.5)])
 
+    # 5. Done queue_task in _cancel_queue_task (pending stale future, done stale future, cancelled, exception)
+    stale_pending: asyncio.Future[bool] = asyncio.Future()
+    stale_done: asyncio.Future[bool] = asyncio.Future()
+    stale_done.set_result(True)
+    for case_kind in ("pending", "done", "cancelled", "exc"):
+        connection._writer = _make_safe_writer()
+        connection._reader = MagicMock()
+        connection._pending_future = None
+        done_r: asyncio.Future[bytes] = asyncio.Future()
+        done_q: asyncio.Future[Any] = asyncio.Future()
+        if case_kind == "pending":
+            done_q.set_result(("<Stale/>", stale_pending))
+        elif case_kind == "done":
+            done_q.set_result(("<Done/>", stale_done))
+        elif case_kind == "cancelled":
+            done_q.cancel()
+        else:
+            done_q.set_exception(RuntimeError("queue boom"))
+        spawn_pair = [done_r, done_q]
+
+        with (
+            patch(
+                "custom_components.climate_ip.samsung_2878.asyncio.create_task",
+                side_effect=lambda c, pair=spawn_pair, fallback=done_r: (
+                    c.close() if hasattr(c, "close") else None,
+                    pair.pop(0) if pair else fallback,
+                )[1],
+            ),
+            patch(
+                "custom_components.climate_ip.samsung_2878.asyncio.wait",
+                new_callable=AsyncMock,
+                return_value=({done_r}, {done_q}),
+            ),
+            patch.object(
+                connection,
+                "_process_read_queue",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch.object(connection, "_close_connection", new_callable=AsyncMock),
+            patch(
+                "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+                new_callable=AsyncMock,
+                side_effect=[None, asyncio.CancelledError()],
+            ),
+            contextlib.suppress(asyncio.CancelledError),
+        ):
+            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+
+    assert stale_pending.done()
+    assert isinstance(stale_pending.exception(), CannotConnect)
+    assert stale_done.result() is True
+
+    # 6. Pending queue_task normal cancellation + exact sleep(0.05) on EOF
+    connection._writer = _make_safe_writer()
+    connection._reader = MagicMock()
+    connection._reader.read = AsyncMock(side_effect=[b"chunk1", b"chunk2"])
+    connection._cmd_queue = asyncio.Queue()
+    connection._pending_future = None
+    orig_create = asyncio.create_task
+    real_tasks: list[asyncio.Task[Any]] = []
+    sleep_calls: list[Any] = []
+
+    def _spy_create_task(coro: Any) -> asyncio.Task[Any]:
+        t = orig_create(coro)
+        real_tasks.append(t)
+        return t
+
+    async def _rec_sleep(delay: Any) -> None:
+        sleep_calls.append(delay)
+
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.create_task",
+            side_effect=_spy_create_task,
+        ),
+        patch.object(
+            connection,
+            "_process_read_queue",
+            new_callable=AsyncMock,
+            side_effect=[None, asyncio.CancelledError()],
+        ) as mock_proc_read_eof,
+        patch.object(connection, "_close_connection", new_callable=AsyncMock),
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            side_effect=_rec_sleep,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+
+    assert sleep_calls == [2, 0.05]
+    assert mock_proc_read_eof.await_count == 2
+    assert real_tasks[1].cancelled() is True
+
+    # 7. Outer cancellation while _cancel_queue_task awaits cancelled queue_task propagates CancelledError
+    connection._writer = _make_safe_writer()
+    connection._cmd_queue = asyncio.Queue()
+    connection._pending_future = None
+    read_started = asyncio.Event()
+    read_trigger: asyncio.Future[bytes] = asyncio.Future()
+
+    async def _gated_read(_size: int) -> bytes:
+        read_started.set()
+        return await read_trigger
+
+    connection._reader = MagicMock()
+    connection._reader.read = AsyncMock(side_effect=_gated_read)
+    outer_tasks: list[asyncio.Task[Any]] = []
+    outer_sleeps: list[Any] = []
+
+    def _spy_outer_create(coro: Any) -> asyncio.Task[Any]:
+        t = orig_create(coro)
+        outer_tasks.append(t)
+        return t
+
+    orig_sleep = asyncio.sleep
+
+    async def _outer_sleep(delay: Any) -> None:
+        if delay == 0:
+            await orig_sleep(0)
+            return
+        outer_sleeps.append(delay)
+
+    async def _proc_read_and_cancel_outer(_buf: bytes) -> None:
+        outer_tasks[1].add_done_callback(lambda _: mgr_outer.cancel())
+
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.create_task",
+            side_effect=_spy_outer_create,
+        ),
+        patch.object(
+            connection,
+            "_process_read_queue",
+            side_effect=_proc_read_and_cancel_outer,
+        ),
+        patch.object(connection, "_close_connection", new_callable=AsyncMock),
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            side_effect=_outer_sleep,
+        ),
+    ):
+        mgr_outer = orig_create(connection._connection_manager())
+        await read_started.wait()
+        await asyncio.sleep(0)
+        read_trigger.set_result(b"eof")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(mgr_outer, timeout=0.05)
+    assert outer_sleeps == [2]
+
+    # 8. Self-healing: skips cancelled queued command, clears done _pending_future, resolves valid command
+    stale_pre_pending: asyncio.Future[bool] = asyncio.Future()
+    stale_pre_pending.cancel()
+    connection._pending_future = stale_pre_pending
+
+    stale_queued_fut: asyncio.Future[bool] = asyncio.Future()
+    stale_queued_fut.cancel()
+    valid_fut: asyncio.Future[bool] = asyncio.Future()
+    connection._cmd_queue = asyncio.Queue()
+    await connection._cmd_queue.put((connection._poll_command, stale_queued_fut))
+    await connection._cmd_queue.put((connection._poll_command, valid_fut))
+
+    connection._writer = _make_safe_writer()
+    read_calls = 0
+    written_cmds: list[str] = []
+    write_done = asyncio.Event()
+
+    async def _controlled_read(_size: int) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            await write_done.wait()
+            return b'<Response Type="DeviceState" Status="Okay"></Response>'
+        fut: asyncio.Future[bytes] = asyncio.Future()
+        return await fut
+
+    connection._reader = MagicMock()
+    connection._reader.read = AsyncMock(side_effect=_controlled_read)
+
+    async def _capture_write(cmd: str) -> bool:
+        written_cmds.append(cmd)
+        write_done.set()
+        return True
+
+    with (
+        patch.object(connection, "_write_data", side_effect=_capture_write),
+        patch.object(
+            connection,
+            "_parse_and_update_state",
+            new_callable=AsyncMock,
+            return_value=(True, False, {"AC_FUN_POWER": "On"}),
+        ),
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mgr_task = asyncio.create_task(connection._connection_manager())
+        await asyncio.wait_for(valid_fut, timeout=0.05)
+        mgr_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await mgr_task
+
+    assert valid_fut.done()
+    assert valid_fut.result() is True
+    assert connection._pending_future is None
+    assert len(written_cmds) == 1
+
 
 async def test_async_execute_complete(
-    connection: ConnectionSamsung2878, monkeypatch: pytest.MonkeyPatch
+    connection: ConnectionSamsung2878,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify async_execute auto-start, backoff fast-fail, poll/data execution, and errors."""
     assert samsung_module.COMMAND_TIMEOUT == 20.0
@@ -2178,16 +2532,61 @@ async def test_async_execute_complete(
     assert connection._pending_future is other_fut
     connection._pending_future = None
 
-    # 6. Non-timeout exception on future propagates cleanly
+    # Real queue TimeoutError cancels queued future
+    connection._cmd_queue = asyncio.Queue()
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.timeout",
+            side_effect=[contextlib.nullcontext(), TimeoutError],
+        ),
+        patch.object(connection, "_close_connection", new_callable=AsyncMock),
+        pytest.raises(CannotConnect, match="Command timed out"),
+    ):
+        await connection.async_execute(None, None, "<Test/>", None)
+    _, timed_out_fut = connection._cmd_queue.get_nowait()
+    assert timed_out_fut.cancelled() is True
+
+    # 6. Non-timeout exception propagates cleanly; CannotConnect logs DEBUG, unexpected logs ERROR
     async def _error_put(item: tuple[str, asyncio.Future[bool]]) -> None:
         _, fut = item
         fut.set_exception(CannotConnect("disconnected mid-command"))
 
+    connection._cmd_queue = MagicMock()
     connection._cmd_queue.put = AsyncMock(side_effect=_error_put)
-    with pytest.raises(CannotConnect, match="disconnected mid-command"):
+    caplog.clear()
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+        pytest.raises(CannotConnect, match="disconnected mid-command"),
+    ):
         await asyncio.wait_for(
             connection.async_execute(None, None, "<Test/>", None), timeout=0.05
         )
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Command failed with expected connection error" in r.message
+        for r in caplog.records
+    )
+
+    async def _raise_runtime(item: tuple[str, asyncio.Future[bool]]) -> None:
+        _, fut = item
+        fut.set_exception(RuntimeError("unexpected boom"))
+
+    connection._cmd_queue.put = AsyncMock(side_effect=_raise_runtime)
+    caplog.clear()
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
+        ),
+        pytest.raises(RuntimeError, match="unexpected boom"),
+    ):
+        await connection.async_execute(None, None, "<Test/>", None)
+    assert any(
+        r.levelno == logging.ERROR and "Command failed with exception" in r.message
+        for r in caplog.records
+    )
 
 
 # ============================================================================
@@ -2215,6 +2614,8 @@ async def test_close_connection_fails_pending_and_queued_futures(
 
     assert connection._pending_future is None
     assert connection._cmd_queue.empty()
+    assert pending_fut.done()
+    assert queued_pending.done()
     assert isinstance(pending_fut.exception(), CannotConnect)
     assert isinstance(queued_pending.exception(), CannotConnect)
     assert queued_done.cancelled()
@@ -2231,125 +2632,10 @@ async def test_close_connection_fails_pending_and_queued_futures(
     assert connection._is_ready.is_set()
     assert connection._pending_future is None
     assert connection._cmd_queue.empty()
+    assert stale_pending.done()
+    assert stale_queued.done()
     assert isinstance(stale_pending.exception(), CannotConnect)
     assert isinstance(stale_queued.exception(), CannotConnect)
-
-
-async def test_queue_and_message_ignore_done_futures_and_self_heal(
-    connection: ConnectionSamsung2878,
-) -> None:
-    """Verify stale cancelled futures never wedge _pending_future or block subsequent commands."""
-    # 1. _process_command_queue skips already-done future without writing
-    done_fut: asyncio.Future[bool] = asyncio.Future()
-    done_fut.cancel()
-    q_task: asyncio.Future[Any] = asyncio.Future()
-    q_task.set_result(('<Request Type="DeviceState"/>\n', done_fut))
-
-    with patch.object(connection, "_write_data", new_callable=AsyncMock) as mock_write:
-        await connection._process_command_queue(q_task)  # type: ignore[arg-type]
-        mock_write.assert_not_awaited()
-    assert connection._pending_future is None
-
-    # 2. _handle_message clears an already-done _pending_future on incoming Update
-    _wire_inline_executor(connection)
-    connection.set_update_callback(AsyncMock())
-    already_done: asyncio.Future[bool] = asyncio.Future()
-    already_done.cancel()
-    connection._pending_future = already_done
-    await connection._handle_message(
-        '<?xml version="1.0"?><Update Type="Status"><Status DUID="1">'
-        '<Attr ID="AC_FUN_OTEMP" Value="17.0"/></Status></Update>'
-    )
-    assert connection._pending_future is None
-
-    # 3. _connection_manager skips cancelled queued command, self-heals done _pending_future,
-    #    and processes the next valid DeviceState command cleanly
-    stale_pre_pending: asyncio.Future[bool] = asyncio.Future()
-    stale_pre_pending.cancel()
-    connection._pending_future = stale_pre_pending
-
-    stale_queued_fut: asyncio.Future[bool] = asyncio.Future()
-    stale_queued_fut.cancel()
-    valid_fut: asyncio.Future[bool] = asyncio.Future()
-    await connection._cmd_queue.put((connection._poll_command, stale_queued_fut))
-    await connection._cmd_queue.put((connection._poll_command, valid_fut))
-
-    connection._writer = _make_safe_writer()
-    read_calls = 0
-    written_cmds: list[str] = []
-    write_done = asyncio.Event()
-
-    async def _controlled_read(_size: int) -> bytes:
-        nonlocal read_calls
-        read_calls += 1
-        if read_calls == 1:
-            await write_done.wait()
-            return (
-                b'<?xml version="1.0"?><Response Type="DeviceState" Status="Okay">'
-                b'<DeviceState><Device DUID="1">'
-                b'<Attr ID="AC_FUN_POWER" Value="On"/>'
-                b"</Device></DeviceState></Response>"
-            )
-        fut: asyncio.Future[bytes] = asyncio.Future()
-        return await fut
-
-    connection._reader = MagicMock()
-    connection._reader.read = AsyncMock(side_effect=_controlled_read)
-
-    async def _capture_write(cmd: str) -> bool:
-        written_cmds.append(cmd)
-        write_done.set()
-        return True
-
-    with (
-        patch.object(connection, "_write_data", side_effect=_capture_write),
-        patch(
-            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
-            new_callable=AsyncMock,
-        ),
-    ):
-        mgr_task = asyncio.create_task(connection._connection_manager())
-        await asyncio.wait_for(valid_fut, timeout=0.5)
-        mgr_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await mgr_task
-
-    assert valid_fut.result() is True
-    assert connection._pending_future is None
-    assert len(written_cmds) == 1
-
-
-async def test_handle_reconnection_delegates_err_offline_type(
-    connection: ConnectionSamsung2878,
-) -> None:
-    """Verify CannotConnect delegates 'Service' while AuthError passes None to backoff."""
-    with (
-        patch.object(
-            connection,
-            "_check_network_reachability",
-            new_callable=AsyncMock,
-            return_value=True,
-        ),
-        patch.object(
-            connection,
-            "_establish_connection_and_handshake",
-            new_callable=AsyncMock,
-        ) as mock_hs,
-        patch.object(
-            connection,
-            "_backoff_after_failure",
-            new_callable=AsyncMock,
-            return_value=False,
-        ) as mock_backoff,
-    ):
-        mock_hs.side_effect = CannotConnect("handshake fail")
-        assert await connection.handle_reconnection() is False
-        mock_backoff.assert_awaited_once_with("Service")
-
-        mock_backoff.reset_mock()
-        mock_hs.side_effect = AuthError("auth fail")
-        assert await connection.handle_reconnection() is False
-        mock_backoff.assert_awaited_once_with(None)
 
 
 async def test_cancel_propagation_and_cleanup(
@@ -2396,6 +2682,7 @@ async def test_cancel_propagation_and_cleanup(
         await un_cancellable_read
 
     writer_finally = _make_safe_writer()
+    writer_finally.close.side_effect = OSError("close failed")
     connection._read_task = read_task_outer
     connection._writer = writer_finally
     connection._reader = MagicMock()
@@ -2451,9 +2738,20 @@ async def test_cancel_propagation_and_cleanup(
     writer_block.wait_closed = AsyncMock(side_effect=_block_wait_closed)
     connection._manager_task = asyncio.create_task(_mgr_blocked_in_close())
     await close_entered.wait()
-    await asyncio.wait_for(connection.stop_listening(), timeout=0.5)
+    await asyncio.wait_for(connection.stop_listening(), timeout=0.05)
     assert connection._manager_task is None
     assert connection._writer is None
+
+    # 4b. stop_listening propagates outer cancellation when manager_task.cancelled() is already True
+    outer_mgr_task = asyncio.create_task(asyncio.sleep(60))
+    await asyncio.sleep(0)
+    connection._manager_task = outer_mgr_task
+    with patch.object(connection, "_close_connection", new_callable=AsyncMock):
+        stop_task = asyncio.create_task(connection.stop_listening())
+        outer_mgr_task.add_done_callback(lambda _: stop_task.cancel())
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop_task, timeout=0.05)
+    assert outer_mgr_task.cancelled()
 
     # 5. async_execute & _post_connect_status_request clean up future on CancelledError
     connection._manager_task = MagicMock()
@@ -2473,6 +2771,19 @@ async def test_cancel_propagation_and_cleanup(
     assert exec_fut.cancelled()
     assert connection._pending_future is None
 
+    # CancelledError at timeout entry while future is still pending cancels queued future
+    connection._cmd_queue = asyncio.Queue()
+    with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.asyncio.timeout",
+            side_effect=[contextlib.nullcontext(), asyncio.CancelledError],
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await connection.async_execute(None, None, "<Control/>", None)
+    _, cancelled_exec_fut = connection._cmd_queue.get_nowait()
+    assert cancelled_exec_fut.cancelled() is True
+
     connection._cfg.duid = "DUID1"
     with patch(
         "custom_components.climate_ip.samsung_2878.asyncio.sleep",
@@ -2488,88 +2799,27 @@ async def test_cancel_propagation_and_cleanup(
     assert post_fut.cancelled()
     assert connection._pending_future is None
 
-
-async def test_ssl_config_deferred_persistence_and_copy(
-    connection: ConnectionSamsung2878,
-) -> None:
-    """Verify SSL config is persisted only after auth succeeds and stored config is copied."""
-    stored_cfg = {"cert": "relative.pem", "cipher_name": SUITE_D[1], "verify_mode": 0}
-    conn_copy = ConnectionSamsung2878(
-        {
-            CONF_MAC: "AA:BB:CC:DD:EE:FF",
-            CONF_IP_ADDRESS: "192.168.1.100",
-            CONF_TOKEN: "tok",
-            "_ssl_config_2878": stored_cfg,
-        },
-        MagicMock(),
-    )
-    assert stored_cfg["cert"] == "relative.pem"
-    assert conn_copy._last_successful_config is not stored_cfg
-    assert conn_copy._last_successful_config is not None
-    assert conn_copy._last_successful_config["cert"] == _resolve_cert_path(
-        "relative.pem"
-    )
-
-    # Failed greeting and InvalidateAccount do NOT overwrite _last_successful_config or call callback
-    connection._cfg.host = "10.0.0.1"
-    connection._cfg.port = 2878
-    connection._last_successful_config = {"cert": None, "cipher_name": "PREV"}
-    connection._connection_init_template = MagicMock()
-    connection._connection_init_template.async_render.return_value = "<Auth/>"
-    mock_ctrl = MagicMock()
-    mock_ctrl.hass = MagicMock()
-    mock_ctrl.on_ssl_config_updated = MagicMock()
-    connection._controller = mock_ctrl
-
+    connection._cmd_queue = asyncio.Queue()
     with (
-        patch("socket.socket"),
-        patch("asyncio.get_running_loop") as mock_loop,
         patch(
-            "asyncio.open_connection",
+            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
             new_callable=AsyncMock,
-            return_value=(MagicMock(), _make_safe_writer()),
         ),
         patch(
-            "custom_components.climate_ip.samsung_2878.async_create_samsung_ssl_context",
-            new_callable=AsyncMock,
+            "custom_components.climate_ip.samsung_2878.asyncio.timeout",
+            side_effect=asyncio.CancelledError,
         ),
-        patch.object(
-            connection, "_read_full_response", new_callable=AsyncMock
-        ) as mock_read,
-        patch.object(connection, "_write_data", new_callable=AsyncMock),
-        patch.object(
-            connection,
-            "_parse_and_update_state",
-            new_callable=AsyncMock,
-            return_value=(False, False, None),
-        ),
+        pytest.raises(asyncio.CancelledError),
     ):
-        mock_loop.return_value.sock_connect = AsyncMock()
-
-        # Greeting failure
-        mock_read.side_effect = ["BAD_GREETING"]
-        with pytest.raises(CannotConnect):
-            await connection._establish_connection_and_handshake()
-        mock_ctrl.on_ssl_config_updated.assert_not_called()
-        assert connection._last_successful_config == {
-            "cert": None,
-            "cipher_name": "PREV",
-        }
-
-        # Session collision (InvalidateAccount)
-        mock_read.side_effect = ["DPLUG-1.6\n", PROTOCOL_2878_INVALIDATE]
-        assert await connection._establish_connection_and_handshake() is False
-        mock_ctrl.on_ssl_config_updated.assert_not_called()
-        assert connection._last_successful_config == {
-            "cert": None,
-            "cipher_name": "PREV",
-        }
+        await connection._post_connect_status_request()
+    _, cancelled_post_fut = connection._cmd_queue.get_nowait()
+    assert cancelled_post_fut.cancelled() is True
 
 
 async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify cold start logs DEBUG instead of misleading INFO 'Connection lost'."""
+    """Verify cold start logs DEBUG instead of INFO and tracks _disconnected_since."""
     real_logger = logging.getLogger("test.samsung_2878.cold_start")
     conn = ConnectionSamsung2878(
         {
@@ -2580,7 +2830,12 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         real_logger,
     )
 
+    mono_now = 100.0
     with (
+        patch(
+            "custom_components.climate_ip.samsung_2878.time.monotonic",
+            side_effect=lambda: mono_now,
+        ),
         patch.object(
             conn,
             "_check_network_reachability",
@@ -2595,11 +2850,13 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         ),
         caplog.at_level(logging.DEBUG, logger="test.samsung_2878.cold_start"),
     ):
-        # 1. Cold start: _initial_connection_done is False -> DEBUG, no INFO "Connection lost"
+        # 1. Cold start: _initial_connection_done is False -> DEBUG, sets _disconnected_since once
         assert conn._initial_connection_done is False
         assert conn._is_available is True
+        assert conn._disconnected_since is None
         assert await conn.handle_reconnection() is True
         assert conn._is_available is False
+        assert conn._disconnected_since == 100.0
         assert any(
             r.levelno == logging.DEBUG
             and "Establishing initial connection..." in r.message
@@ -2607,9 +2864,14 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         )
         assert not any("Connection lost" in r.message for r in caplog.records)
 
-        # 2. Initial _on_connection_ready: logs INFO "Connection ready", NOT "Connection re-established"
+        mono_now = 115.0
+        assert await conn.handle_reconnection() is True
+        assert conn._disconnected_since == 100.0
+
+        # 2. Initial _on_connection_ready: resets _disconnected_since and logs INFO "Connection ready"
         caplog.clear()
         conn._on_connection_ready()
+        assert conn._disconnected_since is None
         assert conn._is_available is True
         assert conn._initial_connection_done is True
         assert any(
@@ -2618,15 +2880,25 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         )
         assert not any("Connection re-established" in r.message for r in caplog.records)
 
-        # 3. Real disconnect after established session -> INFO "Connection lost"
+        # 3. Real disconnect after established session -> sets _disconnected_since and logs INFO
+        mono_now = 200.0
         caplog.clear()
         assert await conn.handle_reconnection() is True
         assert conn._is_available is False
+        assert conn._disconnected_since == 200.0
         assert any(
             r.levelno == logging.INFO
             and "Connection lost. Attempting to reconnect..." in r.message
             for r in caplog.records
         )
+
+        # Preserves existing _disconnected_since when already set on an available transition
+        conn._is_available = True
+        conn._disconnected_since = 180.0
+        mono_now = 220.0
+        assert await conn.handle_reconnection() is True
+        assert conn._disconnected_since == 180.0
+        conn._is_available = False
 
         # 4. Subsequent retry while already down -> DEBUG "Connection is down", no INFO
         caplog.clear()
@@ -2647,80 +2919,6 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
             r.levelno == logging.DEBUG and "Connection re-established" in r.message
             for r in caplog.records
         )
-
-
-async def test_cannot_connect_logged_as_debug_not_error(
-    connection: ConnectionSamsung2878,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify CannotConnect in async_execute / _post_connect_status_request logs DEBUG, not ERROR."""
-    monkeypatch.setattr(samsung_module, "COMMAND_TIMEOUT", 0.05)
-    connection._manager_task = MagicMock()
-    connection._manager_task.done.return_value = False
-    connection._is_ready.set()
-
-    async def _raise_cannot_connect(item: tuple[str, asyncio.Future[bool]]) -> None:
-        _, fut = item
-        fut.set_exception(CannotConnect("Connection closed"))
-
-    connection._cmd_queue = MagicMock()
-    connection._cmd_queue.put = AsyncMock(side_effect=_raise_cannot_connect)
-
-    caplog.clear()
-    with (
-        caplog.at_level(
-            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
-        ),
-        pytest.raises(CannotConnect, match="Connection closed"),
-    ):
-        await connection.async_execute(None, None, "<Test/>", None)
-
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any(
-        r.levelno == logging.DEBUG
-        and "Command failed with expected connection error" in r.message
-        for r in caplog.records
-    )
-
-    # Unexpected Exception still logs ERROR
-    async def _raise_runtime(item: tuple[str, asyncio.Future[bool]]) -> None:
-        _, fut = item
-        fut.set_exception(RuntimeError("unexpected boom"))
-
-    connection._cmd_queue.put = AsyncMock(side_effect=_raise_runtime)
-    caplog.clear()
-    with (
-        caplog.at_level(
-            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
-        ),
-        pytest.raises(RuntimeError, match="unexpected boom"),
-    ):
-        await connection.async_execute(None, None, "<Test/>", None)
-    assert any(
-        r.levelno == logging.ERROR and "Command failed with exception" in r.message
-        for r in caplog.records
-    )
-
-    # _post_connect_status_request logs CannotConnect at DEBUG, not ERROR
-    connection._cmd_queue.put = AsyncMock(side_effect=CannotConnect("closed"))
-    caplog.clear()
-    with (
-        patch(
-            "custom_components.climate_ip.samsung_2878.asyncio.sleep",
-            new_callable=AsyncMock,
-        ),
-        caplog.at_level(
-            logging.DEBUG, logger="custom_components.climate_ip.samsung_2878"
-        ),
-    ):
-        await connection._post_connect_status_request()
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any(
-        r.levelno == logging.DEBUG
-        and "Post-reconnection status request aborted" in r.message
-        for r in caplog.records
-    )
 
 
 async def test_handle_reconnection_flap_suppression_and_recovery(
@@ -2816,12 +3014,38 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
             for r in caplog.records
         )
 
+        # Exact window boundary (== FLAP_LOG_WINDOW_SEC) must NOT evict oldest timestamp (> vs >=)
+        conn._disconnect_log_times.clear()
+        conn._disconnect_log_times.extend([2000.0, 2050.0, 2100.0])
+        conn._flap_suppression_active = False
+        conn._suppressed_reconnect_cycles = 0
+        conn._is_available = True
+        mono_now = 2000.0 + FLAP_LOG_WINDOW_SEC
+        assert await conn.handle_reconnection() is True
+        assert 2000.0 in conn._disconnect_log_times
+        assert len(conn._disconnect_log_times) == FLAP_LOG_BURST_LIMIT + 1
+        assert conn._flap_suppression_active is True
+
+        # Strictly older than FLAP_LOG_WINDOW_SEC (> window) evicts expired timestamps via popleft()
+        conn._is_available = True
+        conn._flap_suppression_active = False
+        mono_now = 2050.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        assert await conn.handle_reconnection() is True
+        assert 2000.0 not in conn._disconnect_log_times
+        assert 2050.0 not in conn._disconnect_log_times
+        assert list(conn._disconnect_log_times) == [
+            2100.0,
+            2000.0 + FLAP_LOG_WINDOW_SEC,
+            mono_now,
+        ]
+        assert conn._flap_suppression_active is False
+
 
 async def test_flapping_repair_issue_creation_and_message_autoclear(
-    hass: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify frequent disconnects create a repair issue once and auto-clear on steady polling."""
+    hass = MagicMock()
     conn = ConnectionSamsung2878(
         {
             CONF_MAC: "BC:8C:CD:5B:54:F6",
@@ -2909,6 +3133,13 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         await conn._handle_message("<Update/>")
         mock_delete.assert_not_called()
 
+        # Exact stability window boundary (<=) must NOT clear suppression or repair issue yet
+        mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC
+        await conn._handle_message("<Update/>")
+        mock_delete.assert_not_called()
+        assert conn._flapping_repair_created is True
+        assert conn._flap_suppression_active is True
+
         # Once quiet > FLAP_LOG_WINDOW_SEC, steady _handle_message traffic auto-clears it
         mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC + 1.0
         await conn._handle_message("<Update/>")
@@ -2918,12 +3149,21 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         assert conn._flapping_repair_created is False
         assert conn._flap_suppression_active is False
 
+        # Mixed truthiness: only _flap_suppression_active=True (no repair issue) still resets
+        conn._disconnect_log_times.append(2000.0)
+        conn._flap_suppression_active = True
+        conn._flapping_repair_created = False
+        mono_now = 2000.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        await conn._handle_message("<Update/>")
+        assert conn._flap_suppression_active is False
+        assert len(conn._disconnect_log_times) == 0
+
 
 async def test_flapping_repair_issue_ready_clear_stop_and_guards(
-    hass: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify _on_connection_ready / stop_listening clear, name resolution, and error guards."""
+    hass = MagicMock()
     conn = ConnectionSamsung2878(
         {
             CONF_MAC: "AA:BB:CC:11:22:33",
@@ -2937,11 +3177,17 @@ async def test_flapping_repair_issue_ready_clear_stop_and_guards(
     assert conn._try_create_flapping_repair_issue() is False
     conn._try_delete_flapping_repair_issue()
 
-    # 2. Device name resolution fallbacks
+    # 2. Device name resolution fallbacks (duid -> host -> '2878')
     assert conn._flapping_repair_device_name() == "Samsung AC AABBCC112233"
+    conn._cfg.duid = None
+    assert conn._flapping_repair_device_name() == "Samsung AC 192.168.0.150"
+    conn._cfg.host = None
+    assert conn._flapping_repair_device_name() == "Samsung AC 2878"
+    conn._cfg.duid = "AABBCC112233"
+    conn._cfg.host = "192.168.0.150"
 
     class _CtrlWithName:
-        hass = None
+        hass: Any = None
         unique_id = "uid.dot 1"
         log_prefix = "[uid]"
         config = None
@@ -2951,13 +3197,31 @@ async def test_flapping_repair_issue_ready_clear_stop_and_guards(
     assert conn._flapping_repair_device_name() == "Bedroom AC"
     assert conn._flapping_repair_issue_id() == "samsung_2878_flapping_uid_dot_1"
 
-    # 3. Exceptions in async_create_issue / async_delete_issue are caught safely
+    # 3. Hass resolution mixed truthiness and exception guards
     conn._hass = hass
+    conn._controller.hass = None
+    with patch(
+        "custom_components.climate_ip.samsung_2878.async_create_issue"
+    ) as mock_create_ok:
+        assert conn._try_create_flapping_repair_issue() is True
+        mock_create_ok.assert_called_once()
+
+    conn._hass = None
+    conn._controller.hass = hass
+    with patch(
+        "custom_components.climate_ip.samsung_2878.async_create_issue"
+    ) as mock_create_ctrl:
+        assert conn._try_create_flapping_repair_issue() is True
+        mock_create_ctrl.assert_called_once()
+
+    conn._hass = hass
+    conn._controller.hass = None
     with patch(
         "custom_components.climate_ip.samsung_2878.async_create_issue",
         side_effect=RuntimeError("registry error"),
-    ):
+    ) as mock_create_err:
         assert conn._try_create_flapping_repair_issue() is False
+        mock_create_err.assert_called_once()
 
     conn._flapping_repair_created = True
     with (
@@ -2998,3 +3262,153 @@ async def test_flapping_repair_issue_ready_clear_stop_and_guards(
         await conn.stop_listening()
     mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
     assert conn._flapping_repair_created is False
+
+
+async def test_process_initial_message_records_protocol_version(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify _process_initial_message detects and stores DPLUG-1.6 vs DRC-1.00."""
+    _wire_inline_executor(connection)
+
+    assert connection.protocol_version is None
+    assert KEY_PROTOCOL_VERSION not in connection._device_status
+
+    await connection._process_initial_message(f"{PROTOCOL_2878_DPLUG}\r\n")
+    assert connection.protocol_version == PROTOCOL_2878_DPLUG
+    assert connection._device_status[KEY_PROTOCOL_VERSION] == PROTOCOL_2878_DPLUG
+
+    await connection._process_initial_message(f"{PROTOCOL_2878_DRC}\r\n")
+    assert connection.protocol_version == PROTOCOL_2878_DRC
+    assert connection._device_status[KEY_PROTOCOL_VERSION] == PROTOCOL_2878_DRC
+
+    fresh_conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test_proto_fresh"),
+    )
+    _wire_inline_executor(fresh_conn)
+
+    # InvalidateAccount-only greeting leaves protocol_version unset
+    await fresh_conn._process_initial_message(f"<{PROTOCOL_2878_INVALIDATE}/>")
+    assert fresh_conn.protocol_version is None
+    assert KEY_PROTOCOL_VERSION not in fresh_conn._device_status
+
+    # Invalid greeting raises CannotConnect without mutating protocol_version or _device_status
+    with pytest.raises(CannotConnect):
+        await fresh_conn._process_initial_message("UNEXPECTED_BANNER")
+    assert fresh_conn.protocol_version is None
+    assert KEY_PROTOCOL_VERSION not in fresh_conn._device_status
+
+
+def test_parse_start_from_variants() -> None:
+    """Verify _parse_start_from parses valid UTC StartFrom timestamps and rejects bad inputs."""
+    assert (
+        _parse_start_from(
+            '<Response Type="AuthToken" Status="Okay" StartFrom="2026-12-14/11:22:39"/>'
+        )
+        == "2026-12-14T11:22:39+00:00"
+    )
+    assert (
+        _parse_start_from(
+            '<Response Type="AuthToken" Status="Okay" StartFrom="1970-01-01/00:00:00"/>'
+        )
+        == "1970-01-01T00:00:00+00:00"
+    )
+    assert _parse_start_from('<Response Type="AuthToken" Status="Okay"/>') is None
+    assert (
+        _parse_start_from(
+            '<Response Type="AuthToken" Status="Okay" StartFrom="not-a-timestamp"/>'
+        )
+        is None
+    )
+
+
+async def test_authenticate_captures_start_from_clock(
+    connection: ConnectionSamsung2878,
+) -> None:
+    """Verify _authenticate extracts StartFrom into device_clock and _device_status."""
+    tmpl = MagicMock()
+    tmpl.async_render.return_value = "<Auth/>"
+    connection._connection_init_template = tmpl
+
+    assert connection.device_clock is None
+    assert KEY_DEVICE_CLOCK not in connection._device_status
+
+    with (
+        patch.object(connection, "_write_data", new_callable=AsyncMock),
+        patch.object(
+            connection,
+            "_read_full_response",
+            new_callable=AsyncMock,
+            return_value='<Response Type="AuthToken" Status="Okay" StartFrom="2026-12-14/11:22:39"/>',
+        ),
+    ):
+        assert await connection._authenticate() is True
+
+    assert connection.device_clock == "2026-12-14T11:22:39+00:00"
+    assert connection._device_status[KEY_DEVICE_CLOCK] == "2026-12-14T11:22:39+00:00"
+
+    # Auth Okay without StartFrom preserves existing device_clock and leaves fresh connection None
+    fresh_conn = ConnectionSamsung2878(
+        {
+            CONF_MAC: "BC:8C:CD:5B:54:F6",
+            CONF_IP_ADDRESS: "192.168.0.101",
+            CONF_TOKEN: "tok",
+        },
+        logging.getLogger("test_clock_absent"),
+    )
+    fresh_conn._connection_init_template = tmpl
+    with (
+        patch.object(fresh_conn, "_write_data", new_callable=AsyncMock),
+        patch.object(
+            fresh_conn,
+            "_read_full_response",
+            new_callable=AsyncMock,
+            return_value='<Response Type="AuthToken" Status="Okay"/>',
+        ),
+    ):
+        assert await fresh_conn._authenticate() is True
+    assert fresh_conn.device_clock is None
+    assert KEY_DEVICE_CLOCK not in fresh_conn._device_status
+
+
+async def test_outdoor_temp_format_propagation_in_async_execute() -> None:
+    """Verify CONF_OUTDOOR_TEMP_FORMAT stays out of _device_status at init and injects on override."""
+    base_cfg = {
+        CONF_MAC: "BC:8C:CD:5B:54:F6",
+        CONF_IP_ADDRESS: "192.168.0.101",
+        CONF_TOKEN: "tok",
+        CONF_OUTDOOR_TEMP_FORMAT: OUTDOOR_TEMP_FORMAT_AUTO,
+    }
+    auto_conn = ConnectionSamsung2878(base_cfg, logging.getLogger("test_outdoor_auto"))
+    assert auto_conn._device_status == {}
+    auto_conn._is_ready.set()
+    auto_conn._manager_task = MagicMock()
+    auto_conn._manager_task.done.return_value = False
+    auto_conn._device_status = {"AC_OUTDOOR_TEMP": "65"}
+
+    async def _resolve_queue(item: tuple[str, asyncio.Future[bool]]) -> None:
+        item[1].set_result(True)
+
+    with patch.object(auto_conn._cmd_queue, "put", side_effect=_resolve_queue):
+        body, _ = await auto_conn.async_execute(None, None, "<Poll/>", None)
+    assert body is not None
+    assert KEY_OUTDOOR_TEMP_FORMAT not in json.loads(body)
+
+    for fmt in (OUTDOOR_TEMP_FORMAT_FAHRENHEIT, OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET):
+        override_conn = ConnectionSamsung2878(
+            {**base_cfg, CONF_OUTDOOR_TEMP_FORMAT: fmt},
+            logging.getLogger("test_outdoor_override"),
+        )
+        assert override_conn._device_status == {}
+        override_conn._is_ready.set()
+        override_conn._manager_task = MagicMock()
+        override_conn._manager_task.done.return_value = False
+        override_conn._device_status = {"AC_OUTDOOR_TEMP": "77"}
+        with patch.object(override_conn._cmd_queue, "put", side_effect=_resolve_queue):
+            body2, _ = await override_conn.async_execute(None, None, "<Poll/>", None)
+        assert body2 is not None
+        assert json.loads(body2)[KEY_OUTDOOR_TEMP_FORMAT] == fmt

@@ -12,6 +12,7 @@ from custom_components.climate_ip.const import (
     CONF_CONN_METHOD,
     CONF_DEVICE_TYPE,
     CONF_ENABLE_POLLING,
+    CONF_OUTDOOR_TEMP_FORMAT,
     CONF_POLL_INTERVAL,
     CONF_TARGET_TEMP_STEP,
     CONF_TEMP_NATIVE_CURRENT,
@@ -21,6 +22,7 @@ from custom_components.climate_ip.const import (
     CONN_METHOD_REQUESTS,
     DEFAULT_CONF_TEMP_UNIT,
     DEFAULT_ENABLE_POLLING,
+    DEFAULT_OUTDOOR_TEMP_FORMAT,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_TARGET_TEMP_STEP,
     DEVICE_TYPE_SAMSUNG_2878,
@@ -29,6 +31,9 @@ from custom_components.climate_ip.const import (
     DOMAIN,
     MAX_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
+    OUTDOOR_TEMP_FORMAT_AUTO,
+    OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET,
+    OUTDOOR_TEMP_FORMAT_FAHRENHEIT,
 )
 from custom_components.climate_ip.options_flow import OptionsFlowHandler
 from homeassistant.config_entries import OptionsFlowWithReload
@@ -408,3 +413,60 @@ async def test_options_flow_async_step_init_target_temp_step_fallbacks():
     assert result_type["type"] == "create_entry"
     assert result_type["data"][CONF_TARGET_TEMP_STEP] == DEFAULT_TARGET_TEMP_STEP
     assert isinstance(result_type["data"][CONF_TARGET_TEMP_STEP], float)
+
+
+@pytest.mark.asyncio
+async def test_options_flow_outdoor_temp_format_2878_only() -> None:
+    """Verify CONF_OUTDOOR_TEMP_FORMAT selector is exposed only for Port 2878 entries."""
+    # 1. Port 2878 exposes outdoor_temp_format with default 'auto'
+    entry_2878 = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878},
+        options={},
+    )
+    flow_2878 = OptionsFlowHandler(entry_2878)
+    result = await flow_2878.async_step_init()
+    schema = result["data_schema"]
+
+    outdoor_key, outdoor_selector = get_schema_marker(schema, CONF_OUTDOOR_TEMP_FORMAT)
+    assert isinstance(outdoor_key, vol.Optional)
+    assert outdoor_key.default() == DEFAULT_OUTDOOR_TEMP_FORMAT
+    assert outdoor_selector.config["translation_key"] == "outdoor_temp_format"
+    assert outdoor_selector.config["mode"] == SelectSelectorMode.DROPDOWN
+    assert [opt["value"] for opt in outdoor_selector.config["options"]] == [
+        OUTDOOR_TEMP_FORMAT_AUTO,
+        OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET,
+        OUTDOOR_TEMP_FORMAT_FAHRENHEIT,
+    ]
+
+    # 2. Saved option overrides default and submission persists selected value
+    entry_2878_override = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878},
+        options={CONF_OUTDOOR_TEMP_FORMAT: OUTDOOR_TEMP_FORMAT_FAHRENHEIT},
+    )
+    flow_override = OptionsFlowHandler(entry_2878_override)
+    res_override = await flow_override.async_step_init()
+    key_override, _ = get_schema_marker(
+        res_override["data_schema"], CONF_OUTDOOR_TEMP_FORMAT
+    )
+    assert key_override.default() == OUTDOOR_TEMP_FORMAT_FAHRENHEIT
+
+    saved = await flow_override.async_step_init(
+        {CONF_OUTDOOR_TEMP_FORMAT: OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET}
+    )
+    assert saved["type"] == "create_entry"
+    assert saved["data"][CONF_OUTDOOR_TEMP_FORMAT] == OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET
+
+    # 3. Non-2878 entries (8888 / SmartThings) do NOT expose outdoor_temp_format
+    for dev_type in (DEVICE_TYPE_SAMSUNG_8888, DEVICE_TYPE_SMARTTHINGS_HVAC):
+        other_entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_DEVICE_TYPE: dev_type},
+            options={},
+        )
+        res_other = await OptionsFlowHandler(other_entry).async_step_init()
+        other_key, _ = get_schema_marker(
+            res_other["data_schema"], CONF_OUTDOOR_TEMP_FORMAT
+        )
+        assert other_key is None

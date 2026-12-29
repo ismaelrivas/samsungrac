@@ -16,6 +16,7 @@ from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_TOKEN
 from homeassistant.core import callback
 
 from . import const
+from .config_flow_dhcp import ConfigFlowDhcpMixin
 from .config_flow_discovery import ConfigFlowDiscoveryMixin
 from .config_flow_helpers import ConfigFlowHelpersMixin
 from .config_flow_schemas import ConfigFlowSchemasMixin
@@ -42,6 +43,7 @@ class ClimateIpConfigFlow(
     ConfigFlowSchemasMixin,
     ConfigFlowHelpersMixin,
     ConfigFlowDiscoveryMixin,
+    ConfigFlowDhcpMixin,
     ConfigFlow,
     domain=DOMAIN,
 ):

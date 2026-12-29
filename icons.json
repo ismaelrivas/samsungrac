@@ -25,6 +25,9 @@
       "outdoor_temperature": {
         "default": "mdi:thermometer"
       },
+      "humidity": {
+        "default": "mdi:water-percent"
+      },
       "filter_clean_alarm": {
         "default": "mdi:air-filter"
       },
@@ -54,6 +57,12 @@
       },
       "filter_use_time": {
         "default": "mdi:progress-clock"
+      },
+      "filter_life": {
+        "default": "mdi:air-filter"
+      },
+      "device_clock": {
+        "default": "mdi:clock-check-outline"
       },
       "wifi_connection_status": {
         "default": "mdi:wifi"
@@ -89,6 +98,18 @@
       },
       "beep": {
         "default": "mdi:volume-high"
+      },
+      "light": {
+        "default": "mdi:lightbulb"
+      },
+      "sterilize": {
+        "default": "mdi:water-percent"
+      },
+      "smart_on": {
+        "default": "mdi:motion-sensor"
+      },
+      "weather": {
+        "default": "mdi:weather-partly-cloudy"
       }
     }
   },

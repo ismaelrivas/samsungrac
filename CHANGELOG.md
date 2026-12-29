@@ -1,5 +1,31 @@
 # Changelog
 
+## [10.1.0b1] - 2026-12-29
+
+### DHCP Auto-Discovery & Config Flow UX
+- **Samsung Wi-Fi OUI DHCP Auto-Discovery (`manifest.json`, `config_flow.py`, `config_flow_dhcp.py`, `quality_scale.yaml`, `strings.json`, `translations/*.json`)**: Added DHCP OUI matchers (`F8042E*`, `F47B5E*`, `8425DB*`, `5CF6DC*`, `BC8CCD*`) and `registered_devices: true` to `manifest.json`, promoting Gold Quality Scale rules `discovery` and `discovery-update-info` from `exempt` to `done`. Implemented `ConfigFlowDhcpMixin` with `async_step_dhcp`, `async_step_dhcp_confirm`, parallel TCP port `2878`/`8888` probing, automatic IP updates on DHCP lease changes for existing entries, and `SOURCE_IGNORE` handling.
+- **Flow Coordination & Token Backup Step (`config_flow_helpers.py`)**: Added passive-discovery coordination so manual `SOURCE_USER`, reauth, and reconfigure flows bypass pending passive discovery locks and abort matching pending DHCP flows upon manual completion. Added a `save_token` confirmation step displaying newly acquired pairing tokens for safe backup.
+
+### Samsung Port 2878 Dynamic Capabilities, Sensors, Switches & Options
+- **Option-Code Capability Decoding (`diagnostics.py`, `controller_yaml.py`, `samsung_2878.yaml`)**: Decoded the 16-bit `AC_ADD2_OPTIONCODE` bitmask via `decode_option_code()` (exposed as `decoded_option_code` in diagnostics) to dynamically gate HVAC modes (`heat`, `heat_cool`), presets (`Quiet`, `smart`, `comfort`, `boost`, `dlight_cool`, `wind1`–`wind3`), horizontal/rotation swing modes, `purify`, `used_power`, and `humidity`.
+- **Dynamic °C/°F Boundaries & Units (`properties.py`, `climate.py`, `controller_yaml_config.py`, `samsung_2878.yaml`)**: Added `min_template`/`max_template` support in `TemperatureOperation`, converted `ClimateIP.min_temp`/`max_temp` to dynamic properties, and propagated native target temperature units in `YamlConfigLoader`.
+- **Outdoor Temperature Format Option (`options_flow.py`, `const.py`, `samsung_2878.py`, `samsung_2878.yaml`, `strings.json`, `translations/*.json`)**: Added `outdoor_temp_format` (`auto`, `celsius_offset`, `fahrenheit`) for Port 2878 units with automatic detection from `AC_ADD2_OPTIONCODE` capability flags and raw bit-7 encoding (`>= 128`).
+- **Protocol Version, Device Clock & Sleep Timer Scaling (`samsung_2878.py`, `sensor.py`, `samsung_2878.yaml`)**: Added `DPLUG-1.6` / `DRC-1.00` protocol version detection, `AuthToken StartFrom` UTC timestamp parsing (`device_clock` sensor with `SensorDeviceClass.TIMESTAMP` support in `ClimateIpSensor`), and protocol-aware `sleep_timer` scaling.
+- **New Entities, Fixed-Vane Swing Modes & Duplicate-Switch Fix (`samsung_2878.yaml`, `icons.json`, `strings.json`, `translations/*.json`)**: Added presence-gated switches (`light`, `sterilize`, `smart_on`, `weather`), diagnostic/environmental sensors (`humidity`, `filter_life`, `device_clock`, `error_code`), and dynamic fixed-vane swing modes (`indirect`, `direct`, `center`, `wide`, `left`, `right`, `long`) with full `en`/`es`/`de`/`fr` translations and icons. Removed duplicate `type: switch` definitions for `light`, `sterilize`, `smart_on`, and `weather` from `device.sensors` so they are exposed strictly as switch entities.
+- **Breaking / Long-Term Statistics Note (`used_time` on Port 2878)**:
+  - *Root cause:* The hardware counter `AC_ADD2_USEDTIME` on Samsung Port 2878 units is reported in **tenths of an hour** (matching `AC_ADD2_FILTER_USE_TIME`), not minutes. Prior releases (`<= 10.0.2b3`) divided by `60` instead of `10`, under-reporting lifetime runtime by 6× (for example, raw `21995` displayed `366.6 h` instead of `2199.5 h`). It is now divided by `10` (rounded to 1 decimal) and guarded against `< 0` unsupported sentinels; `filter_use_time` is also guarded against `< 0` and `>= 10000` sentinels.
+  - *Scope:* Affects **only** the `Usage Time` (`used_time`) sensor on **Samsung Port 2878** (`samsung_2878.yaml`). Port 8888, MIM-H03, SmartThings, and IntesisBox profiles are unaffected.
+  - *Expected LTS impact:* Because `used_time` uses `state_class: total_increasing`, the first reading after upgrading jumps to 6× the previous value, creating a one-time `+5×` spike in Home Assistant Long-Term Statistics during the upgrade hour; subsequent hourly increments will be exact (`+1.0 h/h` instead of `+0.17 h/h`).
+  - *How to clean up the spike:* In Home Assistant, go to **Developer Tools → Statistics**, locate `Usage Time` (`used_time`), click the adjust icon on the upgrade timestamp, and set that single interval's delta to `0` (or the actual runtime for that hour).
+- **Cloud-Shutdown Mitigation Guide (`README.md`, `strings.json`, `translations/*.json`)**: Updated Port 2878 legacy cloud-shutdown guidance to recommend the companion **Samsung AC Keepalive** Home Assistant App / Docker responder (`https://github.com/ismaelrivas/ha-samsung-ac-keepalive`) with **AdGuard Home → Filters → Custom filtering rules** (`dnsrewrite=NOERROR;A;<HA_HOST_IP>` for `device-auth`, `s1`, `s3`, and `www`, plus optional `time.nuri.net` NTP rewrite for `device_clock`), while keeping `NXDOMAIN` DNS blocking and router WAN blocking documented as lightweight fallbacks.
+
+### Legacy Engine Cleanup & Test Hygiene
+- **Legacy Synchronous Engines (`connection_request.py`, `connection_request_tls_auto.py`)**: Removed redundant inner retry loops and dead fallback code, delegating retries cleanly to `Connection.async_execute_with_retry()`.
+- **Coverage Configuration & Test Expansion (`setup.cfg`, `tests/`)**: Added `[coverage:run]` omits for tests and `demo_states.py`, added `tests/test_config_flow_dhcp.py`, expanded unit tests across `samsung_2878`, `sensor`, `diagnostics`, `config_flow_helpers`, `options_flow`, `properties`, `climate`, and `controller_yaml*`, and added a regression guard banning `type: switch` under `device.sensors`.
+
+### Quality Assurance
+- **Verified Test & Coverage Baseline**: **682 passed** unit tests (0 failed) with **97.99% total coverage** (**100%** on `config_flow.py`, `config_flow_dhcp.py`, and `diagnostics.py`), passing all Home Assistant Core 2026.10 toolchain checks (`ruff`, `mypy`, `pylint`, `hassfest`, `translations`, `licenses`, and `prek`).
+
 ## [10.0.2b3] - 2026-12-09
 
 ### Samsung 2878 Resilience, Long-Term Statistics & Polling Fixes

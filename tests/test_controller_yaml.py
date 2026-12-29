@@ -933,6 +933,43 @@ def test_yaml_controller_climate_state_edge_cases() -> None:
     with pytest.raises(ValueError, match=ERR_INVALID_DEVICE_MODE):
         _ = ctrl.climate_state
 
+    # 6. Dynamic hvac_modes and preset_modes from prop.values filter capabilities at runtime
+    ctrl._cached_static_modes = None
+    prop_hvac = MagicMock(spec=DeviceProperty)
+    prop_hvac.all_values = ["cool", "heat", "heat_cool", "off"]
+    prop_hvac.values = ["cool", "off"]
+
+    prop_preset = MagicMock(spec=DeviceProperty)
+    prop_preset.all_values = ["none", "Smart", "wind1", "wind2", "wind3"]
+    prop_preset.values = ["none", "Smart"]
+
+    ctrl.loader.operations = {
+        ATTR_HVAC_MODE: prop_hvac,
+        ATTR_PRESET_MODE: prop_preset,
+    }
+    ctrl.get_property = MagicMock(
+        side_effect=lambda p: (
+            "cool"
+            if p == ATTR_HVAC_MODE
+            else "Smart"
+            if p == ATTR_PRESET_MODE
+            else None
+        )
+    )
+    dyn_state = ctrl.climate_state
+    assert dyn_state.hvac_modes == (HVACMode.COOL, HVACMode.OFF)
+    assert dyn_state.preset_modes == ("none", "Smart")
+
+    # Non-collection or empty dynamic hvac_modes safely preserve static fallback
+    prop_hvac.values = []
+    dyn_fallback = ctrl.climate_state
+    assert dyn_fallback.hvac_modes == (
+        HVACMode.COOL,
+        HVACMode.HEAT,
+        HVACMode.HEAT_COOL,
+        HVACMode.OFF,
+    )
+
 
 def test_yaml_controller_safe_parsers_and_mode_validator() -> None:
     """Verify _safe_parse_hvac_mode, _safe_parse_temperature, and _validate_mode_value."""

@@ -39,7 +39,12 @@ from custom_components.climate_ip.exceptions import (
     CannotConnect,
     TokenAcquisitionError,
 )
-from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE, SOURCE_USER
+from homeassistant.config_entries import (
+    SOURCE_DHCP,
+    SOURCE_REAUTH,
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+)
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_TOKEN
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.util.yaml import load_yaml
@@ -110,6 +115,304 @@ async def test_cf_helpers_force_arp_update(hass_mock):
 
 
 @pytest.mark.asyncio
+async def test_cf_helpers_passive_discovery_and_unique_id_alignment(hass_mock) -> None:
+    """Cover _resolve_existing_unique_id_for_mac, _iter_matching_in_progress, and passive discovery abort hooks."""
+    # 1. None hass and non-list guards for _async_current_entries and _async_in_progress
+    no_hass_flow = _new_flow()
+    assert (
+        no_hass_flow._resolve_existing_unique_id_for_mac("F8042E000001")
+        == "F8042E000001"
+    )
+    assert no_hass_flow._iter_matching_in_progress("F8042E000001") == []
+
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(flow, "_async_current_entries", return_value=MagicMock()),
+        patch.object(flow, "_async_in_progress", return_value=MagicMock()),
+    ):
+        assert (
+            flow._resolve_existing_unique_id_for_mac("F8042E000001") == "F8042E000001"
+        )
+        assert flow._iter_matching_in_progress("F8042E000001") == []
+
+    # 2. _resolve_existing_unique_id_for_mac aligns legacy colon-MAC entries and skips empties
+    ignored_legacy = MockConfigEntry(
+        domain=DOMAIN, unique_id="f8:04:2e:00:00:01", data={}
+    )
+    blank_entry = MockConfigEntry(domain=DOMAIN, unique_id="", data={})
+    with patch.object(
+        flow, "_async_current_entries", return_value=[blank_entry, ignored_legacy]
+    ) as mock_current_entries:
+        assert (
+            flow._resolve_existing_unique_id_for_mac("F8042E000001")
+            == "f8:04:2e:00:00:01"
+        )
+        assert (
+            flow._resolve_existing_unique_id_for_mac("001122334455") == "001122334455"
+        )
+    assert mock_current_entries.call_args_list == [
+        call(include_ignore=True),
+        call(include_ignore=True),
+    ]
+    assert mock_current_entries.call_args.kwargs["include_ignore"] is True
+
+    # 3. _iter_matching_in_progress filters malformed items and matches normalized MACs
+    flow.flow_data = {CONF_MAC: "F8042E000001"}
+    in_progress_items = [
+        "not_a_dict",
+        {"flow_id": "bad_ctx", "context": "not_a_dict"},
+        {"flow_id": "missing_uid", "context": {"source": SOURCE_DHCP}},
+        {"flow_id": "empty_uid", "context": {"source": SOURCE_DHCP, "unique_id": ""}},
+        {
+            "flow_id": "non_str_uid",
+            "context": {"source": SOURCE_DHCP, "unique_id": 12345},
+        },
+        {
+            "flow_id": "other_uid",
+            "context": {"source": SOURCE_DHCP, "unique_id": "112233445566"},
+        },
+        {
+            "flow_id": "dhcp_match",
+            "context": {"source": SOURCE_DHCP, "unique_id": "f8:04:2e:00:00:01"},
+        },
+        {
+            "flow_id": "",
+            "context": {"source": SOURCE_DHCP, "unique_id": "F8042E000001"},
+        },
+        {
+            "flow_id": "user_other",
+            "context": {"source": SOURCE_USER, "unique_id": "F8042E000001"},
+        },
+    ]
+    with patch.object(
+        flow, "_async_in_progress", return_value=in_progress_items
+    ) as mock_in_progress:
+        matches = flow._iter_matching_in_progress("mim-uuid-1")
+    assert [m["flow_id"] for m in matches] == ["dhcp_match", "", "user_other"]
+    mock_in_progress.assert_called_once_with(include_uninitialized=True)
+    assert mock_in_progress.call_args.kwargs["include_uninitialized"] is True
+
+    norm_flow = _new_flow(hass_mock)
+    with patch.object(
+        norm_flow,
+        "_async_in_progress",
+        return_value=[
+            {
+                "flow_id": "uid_norm_match",
+                "context": {"source": SOURCE_DHCP, "unique_id": "AA-BB:CC:DD:EE:FF"},
+            }
+        ],
+    ):
+        assert [
+            m["flow_id"]
+            for m in norm_flow._iter_matching_in_progress("aa:bb-cc:dd:ee:ff")
+        ] == ["uid_norm_match"]
+
+    non_str_mac_flow = _new_flow(hass_mock)
+    non_str_mac_flow.flow_data = {CONF_MAC: 12345}
+    with patch.object(non_str_mac_flow, "_async_in_progress", return_value=[]):
+        assert non_str_mac_flow._iter_matching_in_progress("AABBCCDDEEFF") == []
+
+    empty_uid_flow = _new_flow(hass_mock)
+    with patch.object(
+        empty_uid_flow,
+        "_async_in_progress",
+        return_value=[
+            {
+                "flow_id": "empty_uid",
+                "context": {"source": SOURCE_DHCP, "unique_id": ""},
+            }
+        ],
+    ):
+        assert empty_uid_flow._iter_matching_in_progress("") == []
+
+    # 4. _async_set_unique_id_for_flow coordinates SOURCE_USER / reauth / SOURCE_RECONFIGURE
+    sentinel_entry = object()
+
+    # 4a. SOURCE_USER + passive SOURCE_DHCP only -> bypasses progress lock & returns result
+    user_passive_flow = _new_flow(hass_mock)
+    user_passive_flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(
+            user_passive_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d_passive",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                }
+            ],
+        ),
+        patch.object(
+            user_passive_flow,
+            "async_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=sentinel_entry,
+        ) as mock_set_uid,
+    ):
+        res_user_passive = await user_passive_flow._async_set_unique_id_for_flow(
+            "AABBCCDDEEFF"
+        )
+    assert res_user_passive is sentinel_entry
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF", raise_on_progress=False)
+    assert mock_set_uid.call_args.kwargs["raise_on_progress"] is False
+
+    # 4b. SOURCE_USER + passive SOURCE_DHCP + non-blocking SOURCE_REAUTH -> bypasses lock
+    user_reauth_flow = _new_flow(hass_mock)
+    user_reauth_flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(
+            user_reauth_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d_passive",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                },
+                {
+                    "flow_id": "r_nonblock",
+                    "context": {"source": SOURCE_REAUTH, "unique_id": "AABBCCDDEEFF"},
+                },
+            ],
+        ),
+        patch.object(
+            user_reauth_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+    ):
+        await user_reauth_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF", raise_on_progress=False)
+    assert mock_set_uid.call_args.kwargs["raise_on_progress"] is False
+
+    # 4c. SOURCE_USER + passive SOURCE_DHCP + blocking SOURCE_USER -> raises on progress
+    user_blocked_flow = _new_flow(hass_mock)
+    user_blocked_flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(
+            user_blocked_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d_passive",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                },
+                {
+                    "flow_id": "u_block",
+                    "context": {"source": SOURCE_USER, "unique_id": "AABBCCDDEEFF"},
+                },
+            ],
+        ),
+        patch.object(
+            user_blocked_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+    ):
+        await user_blocked_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF")
+
+    # 4d. SOURCE_USER + SOURCE_REAUTH only (no passive discovery) -> standard call
+    user_no_passive_flow = _new_flow(hass_mock)
+    user_no_passive_flow.context = {"source": SOURCE_USER}
+    with (
+        patch.object(
+            user_no_passive_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "r_only",
+                    "context": {"source": SOURCE_REAUTH, "unique_id": "AABBCCDDEEFF"},
+                }
+            ],
+        ),
+        patch.object(
+            user_no_passive_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+    ):
+        await user_no_passive_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF")
+
+    # 4e. SOURCE_REAUTH with reauth_entry + passive SOURCE_DHCP -> bypasses lock
+    reauth_passive_flow = _new_flow(hass_mock)
+    reauth_passive_flow.context = {"source": SOURCE_REAUTH}
+    reauth_passive_flow.reauth_entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="AABBCCDDEEFF", data={}
+    )
+    with (
+        patch.object(
+            reauth_passive_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d_passive",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                }
+            ],
+        ),
+        patch.object(
+            reauth_passive_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+    ):
+        await reauth_passive_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF", raise_on_progress=False)
+    assert mock_set_uid.call_args.kwargs["raise_on_progress"] is False
+
+    # 4f. SOURCE_RECONFIGURE + passive SOURCE_DHCP -> bypasses lock & returns result
+    reconf_flow = _new_flow(hass_mock)
+    reconf_flow.context = {"source": SOURCE_RECONFIGURE}
+    with (
+        patch.object(
+            reconf_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d1",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                }
+            ],
+        ),
+        patch.object(
+            reconf_flow,
+            "async_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=sentinel_entry,
+        ) as mock_set_uid,
+    ):
+        res_reconf = await reconf_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    assert res_reconf is sentinel_entry
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF", raise_on_progress=False)
+    assert mock_set_uid.call_args.kwargs["raise_on_progress"] is False
+
+    # 4g. Non-user/non-reconfigure source (SOURCE_DHCP) + passive SOURCE_DHCP -> standard call
+    dhcp_flow = _new_flow(hass_mock)
+    dhcp_flow.context = {"source": SOURCE_DHCP}
+    with (
+        patch.object(
+            dhcp_flow,
+            "_async_in_progress",
+            return_value=[
+                {
+                    "flow_id": "d_other",
+                    "context": {"source": SOURCE_DHCP, "unique_id": "AABBCCDDEEFF"},
+                }
+            ],
+        ),
+        patch.object(
+            dhcp_flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_uid,
+    ):
+        await dhcp_flow._async_set_unique_id_for_flow("AABBCCDDEEFF")
+    mock_set_uid.assert_awaited_once_with("AABBCCDDEEFF")
+
+    # Non-SOURCE_USER does not abort passive discoveries
+    reconf_flow._abort_matching_passive_discoveries("AABBCCDDEEFF")
+    hass_mock.config_entries.flow.async_abort.assert_not_called()
+
+    # 5. _abort_matching_passive_discoveries only aborts DISCOVERY_SOURCES with valid flow_id
+    with patch.object(flow, "_async_in_progress", return_value=in_progress_items):
+        flow._abort_matching_passive_discoveries("mim-uuid-1")
+    hass_mock.config_entries.flow.async_abort.assert_called_once_with("dhcp_match")
+
+
+@pytest.mark.asyncio
 async def test_cf_helpers_resolve_mac_and_set_unique_id(hass_mock):
     """Test _async_resolve_mac_and_set_unique_id across cache hit, ARP fallback, manual, failure, and reauth/reconfigure."""
     # 1. Cached MAC skips ARP
@@ -132,6 +435,7 @@ async def test_cf_helpers_resolve_mac_and_set_unique_id(hass_mock):
         result = await flow._async_resolve_mac_and_set_unique_id("1.1.1.1", None)
         assert result is None
         assert flow.flow_data[CONF_MAC] == "001122334455"
+        assert "unique_id" not in flow.flow_data
         mock_force_arp.assert_not_called()
         mock_get_mac.assert_called_once_with("1.1.1.1")
         mock_set_id.assert_called_once_with("001122334455")
@@ -217,6 +521,28 @@ async def test_cf_helpers_resolve_mac_and_set_unique_id(hass_mock):
         flow.context = {"source": SOURCE_RECONFIGURE}
         await flow._async_resolve_mac_and_set_unique_id("1.1.1.1", "11:22:33:44:55:66")
         mock_abort.assert_not_called()
+
+    # 6. Legacy colon-MAC alignment stores candidate_uid in flow_data["unique_id"]
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_USER}
+    legacy_entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="aa:bb:cc:dd:ee:ff", data={}
+    )
+    with (
+        patch.object(flow, "_async_current_entries", return_value=[legacy_entry]),
+        patch.object(
+            flow, "async_set_unique_id", new_callable=AsyncMock
+        ) as mock_set_id,
+        patch.object(flow, "_abort_if_unique_id_configured") as mock_abort,
+    ):
+        result = await flow._async_resolve_mac_and_set_unique_id(
+            "1.1.1.1", "AA:BB:CC:DD:EE:FF"
+        )
+        assert result is None
+        assert flow.flow_data[CONF_MAC] == "AABBCCDDEEFF"
+        assert flow.flow_data["unique_id"] == "aa:bb:cc:dd:ee:ff"
+        mock_set_id.assert_called_once_with("aa:bb:cc:dd:ee:ff")
+        mock_abort.assert_called_once()
 
 
 # -----------------------------------------------------------------------------
@@ -316,8 +642,9 @@ async def test_cf_helpers_initiate_pairing_and_wait_token_safe(hass_mock):
     mock_acquirer.async_initiate_pairing = AsyncMock(
         side_effect=AbortFlow("already_configured")
     )
-    with pytest.raises(AbortFlow):
+    with pytest.raises(AbortFlow) as exc_info:
         await flow._initiate_pairing_safe()
+    assert exc_info.value.reason == "already_configured"
 
     mock_acquirer.async_initiate_pairing = AsyncMock(
         side_effect=RuntimeError("unexpected")
@@ -344,8 +671,9 @@ async def test_cf_helpers_initiate_pairing_and_wait_token_safe(hass_mock):
         }
 
     mock_acquirer.async_wait_for_token = AsyncMock(side_effect=AbortFlow("aborted"))
-    with pytest.raises(AbortFlow):
+    with pytest.raises(AbortFlow) as exc_info:
         await flow._wait_token_safe()
+    assert exc_info.value.reason == "aborted"
 
     mock_acquirer.async_wait_for_token = AsyncMock(side_effect=RuntimeError("crash"))
     assert await flow._wait_token_safe() == {"ok": False, "error": "unknown_error"}
@@ -593,9 +921,10 @@ async def test_cf_helpers_test_connection_safe(hass_mock):
             "homeassistant.helpers.aiohttp_client.async_get_clientsession",
             side_effect=AbortFlow("reauth_successful"),
         ),
-        pytest.raises(AbortFlow),
+        pytest.raises(AbortFlow) as exc_info,
     ):
         await flow._test_connection_safe()
+    assert exc_info.value.reason == "reauth_successful"
 
     with patch(
         "homeassistant.helpers.aiohttp_client.async_get_clientsession",
@@ -1318,6 +1647,7 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
 
     # 5. Provided MAC preserved over probed MAC
     flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_USER}
     with (
         patch(
             "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
@@ -1330,6 +1660,7 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
             return_value=None,
         ) as mock_resolve,
         patch.object(flow, "_abort_if_unique_id_configured"),
+        patch.object(flow, "_abort_matching_passive_discoveries") as mock_abort_passive,
     ):
         res = await flow._async_process_intesisbox_input(
             {CONF_IP_ADDRESS: "192.168.1.80", CONF_MAC: "AA:BB:CC:DD:EE:FF"}
@@ -1341,9 +1672,35 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
         )
         assert CONF_POLL_INTERVAL not in flow.flow_data
         assert flow.flow_data[CONF_TOKEN] == "AA:BB:CC:DD:EE:FF"
+        mock_abort_passive.assert_called_once_with("AA:BB:CC:DD:EE:FF")
+
+    # 5b. Preexisting unique_id takes precedence over CONF_MAC for passive discovery abort
+    flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_USER}
+    flow.flow_data = {"unique_id": "legacy:uid:01"}
+    with (
+        patch(
+            "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
+            return_value=None,
+        ),
+        patch.object(
+            flow,
+            "_async_resolve_mac_and_set_unique_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch.object(flow, "_abort_if_unique_id_configured"),
+        patch.object(flow, "_abort_matching_passive_discoveries") as mock_abort_passive,
+    ):
+        res = await flow._async_process_intesisbox_input(
+            {CONF_IP_ADDRESS: "192.168.1.80", CONF_MAC: "AA:BB:CC:DD:EE:FF"}
+        )
+        assert res["type"] == FlowResultType.CREATE_ENTRY
+        mock_abort_passive.assert_called_once_with("legacy:uid:01")
 
     # 6. No MAC fallback token
     flow = _new_flow(hass_mock)
+    flow.context = {"source": SOURCE_USER}
     with (
         patch(
             "custom_components.climate_ip.connection_intesisbox.ConnectionIntesisBox.async_probe",
@@ -1356,6 +1713,7 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
             return_value=None,
         ) as mock_resolve,
         patch.object(flow, "_abort_if_unique_id_configured"),
+        patch.object(flow, "_abort_matching_passive_discoveries") as mock_abort_passive,
     ):
         res = await flow._async_process_intesisbox_input(
             {CONF_IP_ADDRESS: "192.168.1.80", CONF_POLL_INTERVAL: ""}
@@ -1366,6 +1724,7 @@ async def test_cf_helpers_process_intesisbox_input(hass_mock):
         )
         assert flow.flow_data[CONF_TOKEN] == "intesisbox"
         assert flow.flow_data[CONF_POLL_INTERVAL] == ""
+        mock_abort_passive.assert_called_once_with("")
 
     # 7. Reauth success via flow_data[CONF_MAC] with mac_val=None
     reauth_entry = MockConfigEntry(domain=DOMAIN, unique_id="001122334455", data={})
@@ -1581,11 +1940,12 @@ async def test_cf_helpers_process_rest_api_input_errors(hass_mock):
             "custom_components.climate_ip.connection_aiohttp.ConnectionAiohttp8888.async_validate_rest_device",
             side_effect=AbortFlow("already_configured"),
         ),
-        pytest.raises(AbortFlow),
+        pytest.raises(AbortFlow) as exc_info,
     ):
         await flow._async_process_rest_api_input(
             {CONF_IP_ADDRESS: "1.2.3.4", CONF_TOKEN: "validtok"}
         )
+    assert exc_info.value.reason == "already_configured"
 
 
 @pytest.mark.asyncio
@@ -2272,6 +2632,7 @@ async def test_cf_helpers_create_entry_reauth_and_reconfigure(hass_mock):
             "reason": "reauth_successful",
         }
         res1 = await flow._create_entry()
+        assert res1["type"] == FlowResultType.ABORT
         assert res1["reason"] == "reauth_successful"
         mock_update.assert_called_once()
         assert mock_update.call_args.args[0] is mock_reauth
@@ -2300,6 +2661,7 @@ async def test_cf_helpers_create_entry_reauth_and_reconfigure(hass_mock):
             "reason": "reconfigure_successful",
         }
         res2 = await flow._create_entry()
+        assert res2["type"] == FlowResultType.ABORT
         assert res2["reason"] == "reconfigure_successful"
         mock_update2.assert_called_once()
         assert mock_update2.call_args.args[0] is mock_rec_entry
@@ -2840,6 +3202,7 @@ async def test_cf_helpers_legacy_colon_mac_and_none_uid_reauth_reconfigure(hass_
         await legacy_flow._async_abort_if_unique_id_mismatch_for_entry(
             legacy_entry, "AABBCCDDEEFF"
         )
+        assert legacy_flow.unique_id is None
 
     # 4. Behavioral raise_on_progress=False check (kills raise_on_progress=True & dropped kwarg)
     in_progress_entry = MockConfigEntry(
@@ -2893,3 +3256,116 @@ async def test_cf_helpers_legacy_colon_mac_and_none_uid_reauth_reconfigure(hass_
         )
     mock_set_uid.assert_not_awaited()
     mock_mismatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cf_helpers_save_token_step_and_routing(hass_mock) -> None:
+    """Verify save_token step is shown once after automatic token acquisition on new setups."""
+    # 1. Acquired token marks _token_acquired
+    flow = _new_flow(hass_mock)
+    flow.flow_data = {
+        CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878,
+        CONF_IP_ADDRESS: "192.0.2.10",
+    }
+    res = await flow._async_handle_acquired_token({"ok": True, "token": "fresh_tok_1"})
+    assert res["step_id"] == "test_connection"
+    assert flow.flow_data["_token_acquired"] is True
+
+    # 2. Successful 2878 connection with acquired token routes to save_token
+    res_conn = await flow._async_handle_test_connection_result({"ok": True})
+    assert res_conn["type"] == FlowResultType.SHOW_PROGRESS_DONE
+    assert res_conn["step_id"] == "save_token"
+
+    # 3. async_step_save_token(None) displays form with token & ip_address placeholders
+    form_res = await flow.async_step_save_token()
+    assert form_res["type"] == FlowResultType.FORM
+    assert form_res["step_id"] == "save_token"
+    assert form_res["last_step"] is True
+    assert form_res["description_placeholders"] == {
+        "ip_address": "192.0.2.10",
+        "token": "fresh_tok_1",
+    }
+
+    # 3b. Missing IP/token defaults placeholders to empty strings
+    empty_flow = _new_flow(hass_mock)
+    empty_form = await empty_flow.async_step_save_token()
+    assert empty_form["type"] == FlowResultType.FORM
+    assert empty_form["step_id"] == "save_token"
+    assert empty_form["last_step"] is True
+    assert empty_form["description_placeholders"] == {
+        "ip_address": "",
+        "token": "",
+    }
+
+    # 4. Submitting save_token pops _token_acquired and creates entry cleanly
+    flow.flow_data[CONF_MAC] = "F8042E000001"
+    with (
+        patch.object(flow, "async_set_unique_id", new_callable=AsyncMock),
+        patch.object(flow, "_abort_if_unique_id_configured"),
+        patch.object(
+            flow,
+            "async_create_entry",
+            side_effect=lambda **kw: {"type": FlowResultType.CREATE_ENTRY, **kw},
+        ),
+    ):
+        done_res = await flow.async_step_save_token({})
+        assert done_res["type"] == FlowResultType.CREATE_ENTRY
+        assert "_token_acquired" not in done_res["data"]
+        assert "_token_acquired" not in flow.flow_data
+
+        # 4b. Repeated submit when _token_acquired is absent does not raise KeyError
+        done_res_repeat = await flow.async_step_save_token({})
+        assert done_res_repeat["type"] == FlowResultType.CREATE_ENTRY
+        assert "_token_acquired" not in flow.flow_data
+
+    # 5. Failed test_connection clears _token_acquired
+    flow_fail = _new_flow(hass_mock)
+    flow_fail.flow_data = {
+        CONF_TOKEN: "bad_tok",
+        "_token_acquired": True,
+    }
+    fail_res = await flow_fail._async_handle_test_connection_result(
+        {"ok": False, "error": "invalid_auth"}
+    )
+    assert fail_res["step_id"] == "handle_error"
+    assert "_token_acquired" not in flow_fail.flow_data
+
+    # 6. _create_entry intercepts _token_acquired on 8888/MIM-H03 setup, but bypasses on reauth/reconfigure
+    flow_8888 = _new_flow(hass_mock)
+    flow_8888.flow_data = {
+        CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_8888,
+        CONF_IP_ADDRESS: "192.0.2.11",
+        CONF_TOKEN: "tok_8888",
+        CONF_MAC: "5CF6DC000002",
+        "_token_acquired": True,
+    }
+    save_res = await flow_8888._create_entry()
+    assert save_res["type"] == FlowResultType.FORM
+    assert save_res["step_id"] == "save_token"
+
+    flow_reauth = _new_flow(hass_mock)
+    flow_reauth.reauth_entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="F8042E000001", data={}
+    )
+    flow_reauth.flow_data = {
+        CONF_DEVICE_TYPE: DEVICE_TYPE_SAMSUNG_2878,
+        CONF_MAC: "F8042E000001",
+        CONF_TOKEN: "new_reauth_tok",
+        "_token_acquired": True,
+    }
+    with (
+        patch.object(flow_reauth, "async_set_unique_id", new_callable=AsyncMock),
+        patch.object(
+            flow_reauth,
+            "_async_abort_if_unique_id_mismatch_for_entry",
+            new_callable=AsyncMock,
+        ),
+        patch.object(
+            flow_reauth,
+            "async_update_reload_and_abort",
+            side_effect=lambda _entry, **kw: {"type": FlowResultType.ABORT, **kw},
+        ),
+    ):
+        reauth_res = await flow_reauth._create_entry()
+    assert reauth_res["reason"] == "reauth_successful"
+    assert "_token_acquired" not in reauth_res["data"]

@@ -802,6 +802,21 @@ class YamlController(ClimateController):
 
         fan_modes_tuple = _get_dynamic_modes(ATTR_FAN_MODE, fan_modes_tuple)
         swing_modes_tuple = _get_dynamic_modes(ATTR_SWING_MODE, swing_modes_tuple)
+        preset_modes_tuple = _get_dynamic_modes(ATTR_PRESET_MODE, preset_modes_tuple)
+
+        hvac_prop = self.get_property_object(ATTR_HVAC_MODE)
+        if hvac_prop is not None and hasattr(hvac_prop, "values"):
+            dynamic_hvac = hvac_prop.values
+            if isinstance(dynamic_hvac, (list, tuple, set)) and dynamic_hvac:
+                parsed_dynamic_hvac = tuple(
+                    dict.fromkeys(
+                        mode
+                        for m in dynamic_hvac
+                        if (mode := self._safe_parse_hvac_mode(m)) is not None
+                    )
+                )
+                if parsed_dynamic_hvac:
+                    hvac_modes_tuple = parsed_dynamic_hvac
 
         def _get_val(prop_name: str) -> Any:
             try:

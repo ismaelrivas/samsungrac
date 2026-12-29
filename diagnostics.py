@@ -20,6 +20,26 @@ if TYPE_CHECKING:
 
 KEY_MAIN_DEVICE: Final = "main"
 REDACTED_TOKEN: Final = "**REDACTED**"
+ATTR_OPTION_CODE: Final = "AC_ADD2_OPTIONCODE"
+
+OPTION_CODE_FLAGS: Final[tuple[tuple[str, int, bool], ...]] = (
+    ("egypt", 1, False),
+    ("spi", 2, False),
+    ("fahrenheit", 4, False),
+    ("turbo_softcool", 8, False),
+    ("ecorun_heat", 16, False),
+    ("quiet", 32, False),
+    ("heater", 64, True),
+    ("color_of_wind", 128, False),
+    ("cold_area", 256, False),
+    ("energy_simulator", 512, False),
+    ("lr_swing", 1024, False),
+    ("humid_sensor", 2048, False),
+    ("ecorun_cool", 4096, False),
+    ("dlight_cool", 8192, False),
+    ("power_consumption", 16384, False),
+    ("inverter", 32768, False),
+)
 
 # Keys containing sensitive data that must be redacted from diagnostic payloads.
 # Kept in sync with helpers.mask_sensitive_data — any new sensitive field should
@@ -162,10 +182,14 @@ def _extract_raw_device_state(coordinator: SamsungClimateCoordinator) -> dict[st
     """Extract raw payload/state representation of the AC unit."""
     devices_state: dict[str, Any] = {}
 
-    for device_id, device in coordinator.devices.items():
-        st = getattr(device, "raw_state", None) or getattr(device, "device_state", None)
-        if st is not None:
-            devices_state[device_id] = st
+    devices = getattr(coordinator, "devices", None)
+    if isinstance(devices, dict):
+        for device_id, device in devices.items():
+            st = getattr(device, "raw_state", None) or getattr(
+                device, "device_state", None
+            )
+            if st is not None:
+                devices_state[device_id] = st
 
     if not devices_state:
         ctrl = coordinator.controller
@@ -178,6 +202,53 @@ def _extract_raw_device_state(coordinator: SamsungClimateCoordinator) -> dict[st
             devices_state[KEY_MAIN_DEVICE] = st
 
     return devices_state
+
+
+def decode_option_code(raw_code: Any) -> dict[str, Any] | None:
+    """Decode AC_ADD2_OPTIONCODE integer bitmask into boolean capability flags."""
+    if raw_code is None or isinstance(raw_code, bool):
+        return None
+    try:
+        code = int(str(raw_code).strip())
+    except ValueError:
+        return None
+    if code < 0:
+        return None
+
+    flags = {
+        name: (not bool(code & mask)) if inverted else bool(code & mask)
+        for name, mask, inverted in OPTION_CODE_FLAGS
+    }
+    return {"raw": code, "flags": flags}
+
+
+def _extract_decoded_option_code(
+    last_poll: Any, raw_state: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Locate and decode AC_ADD2_OPTIONCODE from poll or raw device state payloads."""
+    if (
+        isinstance(last_poll, dict)
+        and ATTR_OPTION_CODE in last_poll
+        and (decoded := decode_option_code(last_poll[ATTR_OPTION_CODE])) is not None
+    ):
+        return decoded
+
+    if isinstance(raw_state, dict):
+        if (
+            ATTR_OPTION_CODE in raw_state
+            and (decoded := decode_option_code(raw_state[ATTR_OPTION_CODE])) is not None
+        ):
+            return decoded
+        for state_dict in raw_state.values():
+            if (
+                isinstance(state_dict, dict)
+                and ATTR_OPTION_CODE in state_dict
+                and (decoded := decode_option_code(state_dict[ATTR_OPTION_CODE]))
+                is not None
+            ):
+                return decoded
+
+    return None
 
 
 async def async_get_config_entry_diagnostics(  # noqa: C901
@@ -236,6 +307,10 @@ async def async_get_config_entry_diagnostics(  # noqa: C901
         if raw_state:
             diagnostics_data["raw_device_state"] = raw_state
 
+        decoded_opt = _extract_decoded_option_code(last_poll, raw_state)
+        if decoded_opt is not None:
+            diagnostics_data["decoded_option_code"] = decoded_opt
+
     elif isinstance(entry_data, dict):
         diagnostics_data["coordinators"] = {}
         total_discovered = 0
@@ -260,6 +335,11 @@ async def async_get_config_entry_diagnostics(  # noqa: C901
 
                 if coordinator.data:
                     coordinator_diag["coordinator_data"] = asdict(coordinator.data)
+
+                coord_raw_state = _extract_raw_device_state(coordinator)
+                decoded_opt = _extract_decoded_option_code(last_poll, coord_raw_state)
+                if decoded_opt is not None:
+                    coordinator_diag["decoded_option_code"] = decoded_opt
 
                 diagnostics_data["coordinators"][device_id] = coordinator_diag
 

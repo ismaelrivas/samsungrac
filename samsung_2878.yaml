@@ -22,7 +22,7 @@ device:
       state_node: 'AC_ADD_SPI'
       status_template: '{{ device_state.AC_ADD_SPI }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_SPI" DUID="{{duid}}"><Attr ID="AC_ADD_SPI" Value="{{value}}" /></Control></Request>'
-      validation_template: '{% if "AC_ADD_SPI" in device_state %}valid{% endif %}'
+      validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if "AC_ADD_SPI" in device_state and (oc < 0 or (oc // 2) % 2 == 1) %}valid{% endif %}'
     beep:
       type: switch
       entity_category: config
@@ -42,6 +42,42 @@ device:
       status_template: '{{ device_state.AC_ADD_AUTOCLEAN }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_AUTOCLEAN" DUID="{{duid}}"><Attr ID="AC_ADD_AUTOCLEAN" Value="{{value}}" /></Control></Request>'
       validation_template: '{% if "AC_ADD_AUTOCLEAN" in device_state %}valid{% endif %}'
+    light:
+      type: switch
+      values:
+        'off': { value: 'Off' }
+        'on': { value: 'On' }
+      state_node: 'AC_ADD_LIGHT'
+      status_template: "{{ device_state.get('AC_ADD_LIGHT', '') }}"
+      connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_LIGHT" DUID="{{duid}}"><Attr ID="AC_ADD_LIGHT" Value="{{value}}" /></Control></Request>'
+      validation_template: '{% if "AC_ADD_LIGHT" in device_state %}valid{% endif %}'
+    sterilize:
+      type: switch
+      values:
+        'off': { value: 'Off' }
+        'on': { value: 'On' }
+      state_node: 'AC_ADD_STERILIZE'
+      status_template: "{{ device_state.get('AC_ADD_STERILIZE', '') }}"
+      connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_STERILIZE" DUID="{{duid}}"><Attr ID="AC_ADD_STERILIZE" Value="{{value}}" /></Control></Request>'
+      validation_template: '{% if "AC_ADD_STERILIZE" in device_state %}valid{% endif %}'
+    smart_on:
+      type: switch
+      values:
+        'off': { value: 'Off' }
+        'on': { value: 'On' }
+      state_node: 'AC_ADD_SMARTON'
+      status_template: "{{ device_state.get('AC_ADD_SMARTON', '') }}"
+      connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_SMARTON" DUID="{{duid}}"><Attr ID="AC_ADD_SMARTON" Value="{{value}}" /></Control></Request>'
+      validation_template: '{% if "AC_ADD_SMARTON" in device_state %}valid{% endif %}'
+    weather:
+      type: switch
+      values:
+        'off': { value: 'Off' }
+        'on': { value: 'On' }
+      state_node: 'AC_ADD_WEATHER'
+      status_template: "{{ device_state.get('AC_ADD_WEATHER', '') }}"
+      connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_ADD_WEATHER" DUID="{{duid}}"><Attr ID="AC_ADD_WEATHER" Value="{{value}}" /></Control></Request>'
+      validation_template: '{% if "AC_ADD_WEATHER" in device_state %}valid{% endif %}'
   operations:
     hvac: # hvac_mode
       type: modes
@@ -52,10 +88,14 @@ device:
             default: "On"
       values:
         'cool': { value : 'Cool' }
-        'heat': { value : 'Heat' }
+        'heat':
+          value: 'Heat'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% set warm = device_state.get("AC_WARM_CAPABILITY", -1) | int(-1) %}{% if (oc >= 0 and (oc // 64) % 2 == 0) or (oc < 0 and warm != 0) %}valid{% endif %}'
         'dry': { value : 'Dry' }
         'fan_only': { value : 'Wind' }
-        'heat_cool': { value : 'Auto' }
+        'heat_cool':
+          value: 'Auto'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% set warm = device_state.get("AC_WARM_CAPABILITY", -1) | int(-1) %}{% if (oc >= 0 and (oc // 64) % 2 == 0) or (oc < 0 and warm != 0) or (device_state.get("AC_FUN_POWER") == "On" and device_state.get("AC_FUN_OPMODE") == "Auto") %}valid{% endif %}'
         'off': { value : 'Off' }
       state_node: 'AC_FUN_OPMODE'
       status_template: '{{ device_state.AC_FUN_OPMODE if device_state.AC_FUN_POWER == "On" else "Off" }}'
@@ -71,11 +111,22 @@ device:
       type: modes
       values:
         'off': { value : 'Off' }
-        'Quiet': { value : 'Quiet' }
+        'Quiet':
+          value: 'Quiet'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 32) % 2 == 1 %}valid{% endif %}'
         'sleep': { value : 'Sleep' }
-        'smart': { value : 'Smart' }
-        'comfort': { value : 'SoftCool' }
-        'boost': { value : 'TurboMode' }
+        'smart':
+          value: 'Smart'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% set op = device_state.get("AC_FUN_OPMODE", "") %}{% if oc < 0 or (op == "Heat" and (oc // 16) % 2 == 1) or (op == "Cool" and (oc // 4096) % 2 == 1) or (op not in ("Heat", "Cool") and ((oc // 16) % 2 == 1 or (oc // 4096) % 2 == 1)) %}valid{% endif %}'
+        'comfort':
+          value: 'SoftCool'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 8) % 2 == 1 %}valid{% endif %}'
+        'boost':
+          value: 'TurboMode'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 8) % 2 == 1 %}valid{% endif %}'
+        'dlight_cool':
+          value: 'DlightCool'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if (oc >= 0 and (oc // 8192) % 2 == 1) or device_state.get("AC_FUN_COMODE") == "DlightCool" %}valid{% endif %}'
       state_node: 'AC_FUN_COMODE'
       status_template: '{{ device_state.AC_FUN_COMODE }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_FUN_COMODE" DUID="{{duid}}"><Attr ID="AC_FUN_COMODE" Value="{{value}}" /></Control></Request>'
@@ -93,14 +144,31 @@ device:
       type: modes
       values:
         'none': { value : 'Off' }
-        'Quiet': { value : 'Quiet' }
+        'Quiet':
+          value: 'Quiet'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 32) % 2 == 1 %}valid{% endif %}'
         'sleep': { value : 'Sleep' }
-        'Smart': { value : 'Smart' }
-        'comfort': { value : 'SoftCool' }
-        'boost': { value : 'TurboMode' }
-        'wind1': { value : 'WindMode1' }
-        'wind2': { value : 'WindMode2' }
-        'wind3': { value : 'WindMode3' }
+        'Smart':
+          value: 'Smart'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% set op = device_state.get("AC_FUN_OPMODE", "") %}{% if oc < 0 or (op == "Heat" and (oc // 16) % 2 == 1) or (op == "Cool" and (oc // 4096) % 2 == 1) or (op not in ("Heat", "Cool") and ((oc // 16) % 2 == 1 or (oc // 4096) % 2 == 1)) %}valid{% endif %}'
+        'comfort':
+          value: 'SoftCool'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 8) % 2 == 1 %}valid{% endif %}'
+        'boost':
+          value: 'TurboMode'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 8) % 2 == 1 %}valid{% endif %}'
+        'wind1':
+          value: 'WindMode1'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 128) % 2 == 1 %}valid{% endif %}'
+        'wind2':
+          value: 'WindMode2'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 128) % 2 == 1 %}valid{% endif %}'
+        'wind3':
+          value: 'WindMode3'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 128) % 2 == 1 %}valid{% endif %}'
+        'dlight_cool':
+          value: 'DlightCool'
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if (oc >= 0 and (oc // 8192) % 2 == 1) or device_state.get("AC_FUN_COMODE") == "DlightCool" %}valid{% endif %}'
       state_node: 'AC_FUN_COMODE'
       status_template: '{{ device_state.AC_FUN_COMODE }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_FUN_COMODE" DUID="{{duid}}"><Attr ID="AC_FUN_COMODE" Value="{{value}}" /></Control></Request>'
@@ -137,10 +205,35 @@ device:
     swing: # swing_mode
       type: modes
       values:
-        'horizontal': { value : "SwingLR" }
+        'horizontal':
+          value: "SwingLR"
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 1024) % 2 == 1 %}valid{% endif %}'
         'vertical': { value : "SwingUD" }
         'off': { value : "Fixed" }
-        'both': { value : "Rotation" }
+        'both':
+          value: "Rotation"
+          validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc < 0 or (oc // 1024) % 2 == 1 %}valid{% endif %}'
+        'indirect':
+          value: "Indirect"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Indirect" %}valid{% endif %}'
+        'direct':
+          value: "Direct"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Direct" %}valid{% endif %}'
+        'center':
+          value: "Center"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Center" %}valid{% endif %}'
+        'wide':
+          value: "Wide"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Wide" %}valid{% endif %}'
+        'left':
+          value: "Left"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Left" %}valid{% endif %}'
+        'right':
+          value: "Right"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Right" %}valid{% endif %}'
+        'long':
+          value: "Long"
+          validation_template: '{% if device_state.get("AC_FUN_DIRECTION") == "Long" %}valid{% endif %}'
       state_node: 'AC_FUN_DIRECTION'
       status_template: '{{ device_state.AC_FUN_DIRECTION }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_FUN_DIRECTION" DUID="{{duid}}"><Attr ID="AC_FUN_DIRECTION" Value="{{value}}" /></Control></Request>'
@@ -149,6 +242,9 @@ device:
       type: temperature
       min: 8
       max: 30
+      unit_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc >= 0 %}{{ "°F" if (oc // 4) % 2 == 1 else "°C" }}{% endif %}'
+      min_template: '{{ 60 if device_unit == "°F" else 8 }}'
+      max_template: '{{ 86 if device_unit == "°F" else 30 }}'
       state_node: 'AC_FUN_TEMPSET'
       status_template: '{{ device_state.AC_FUN_TEMPSET | float if "AC_FUN_TEMPSET" in device_state else "" }}'
       connection_template: '<Request Type="DeviceControl"><Control CommandID="AC_FUN_TEMPSET" DUID="{{duid}}"><Attr ID="AC_FUN_TEMPSET" Value="{{value | round | int}}" /></Control></Request>'
@@ -156,17 +252,22 @@ device:
   attributes:
     sleep_timer:
       type: number
-      status_template: '{{ (device_state.get("AC_FUN_SLEEP", 0) | float(0)) * 0.5 }}'
+      # DPLUG-1.6 reports half-hours (e.g. 2 -> 1.0 h); DRC-1.00 (and values >= 30) report minutes (e.g. 30 -> 0.5 h).
+      status_template: >-
+        {% set raw = device_state.get("AC_FUN_SLEEP", 0) | float(-1) %}
+        {% if raw < 0 %}None{% elif device_state.get("_protocol_version") == "DRC-1.00" or raw >= 30 %}{{ (raw / 60) | round(2) }}{% else %}{{ (raw * 0.5) | round(2) }}{% endif %}
     current_temperature:
       type: temperature
+      unit_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc >= 0 %}{{ "°F" if (oc // 4) % 2 == 1 else "°C" }}{% endif %}'
       status_template: '{{ device_state.AC_FUN_TEMPNOW | float }}'
-      #unit_of_measurement: "°F"
     min_temp:
-      type: number
-      status_template: '8'
+      type: temperature
+      unit_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc >= 0 %}{{ "°F" if (oc // 4) % 2 == 1 else "°C" }}{% endif %}'
+      status_template: '{{ 60 if device_unit == "°F" else 8 }}'
     max_temp:
-      type: number
-      status_template: '30'
+      type: temperature
+      unit_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if oc >= 0 %}{{ "°F" if (oc // 4) % 2 == 1 else "°C" }}{% endif %}'
+      status_template: '{{ 86 if device_unit == "°F" else 30 }}'
     used_power:
       type: number
       name: "Electrical Consumption"
@@ -181,16 +282,21 @@ device:
       unit_of_measurement: "kWh"
       state_class: "total_increasing"
       # Validation
-      validation_template: '{% if "AC_ADD2_USEDPOWER" in device_state %}valid{% endif %}'
+      validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if "AC_ADD2_USEDPOWER" in device_state and (oc < 0 or (oc // 16384) % 2 == 1) %}valid{% endif %}'
   sensors:
     sleep_timer:
       type: number
       name: "Sleep Timer"
-      status_template: '{{ (device_state.get("AC_FUN_SLEEP", 0) | float(0)) * 0.5 }}'
+      # DPLUG-1.6 reports half-hours (e.g. 2 -> 1.0 h); DRC-1.00 (and values >= 30) report minutes (e.g. 30 -> 0.5 h).
+      status_template: >-
+        {% set raw = device_state.get("AC_FUN_SLEEP", 0) | float(-1) %}
+        {% if raw < 0 %}None{% elif device_state.get("_protocol_version") == "DRC-1.00" or raw >= 30 %}{{ (raw / 60) | round(2) }}{% else %}{{ (raw * 0.5) | round(2) }}{% endif %}
       device_class: "duration"
       unit_of_measurement: "h"
       state_class: "measurement"
-      validation_template: '{% if "AC_FUN_SLEEP" in device_state %}valid{% endif %}'
+      validation_template: >-
+        {% set raw = device_state.get("AC_FUN_SLEEP", -1) | float(-1) %}
+        {% if "AC_FUN_SLEEP" in device_state and raw >= 0 %}valid{% endif %}
     used_power:
       type: number
       name: "Electrical Consumption"
@@ -205,52 +311,110 @@ device:
       unit_of_measurement: "kWh"
       state_class: "total_increasing"
       # Validation
-      validation_template: '{% if "AC_ADD2_USEDPOWER" in device_state %}valid{% endif %}'
+      validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if "AC_ADD2_USEDPOWER" in device_state and (oc < 0 or (oc // 16384) % 2 == 1) %}valid{% endif %}'
     outdoor_temperature:
       type: number
       name: "Outdoor Temperature"
-      status_template: '{{ (device_state.get("AC_OUTDOOR_TEMP", 55) | int) - 55 }}'
+      # Supports Celsius-offset (raw - 55), direct Fahrenheit, and auto-detection via AC_ADD2_OPTIONCODE bit 4 / bit 7 (>= 128).
+      status_template: >-
+        {% set raw = device_state.get("AC_OUTDOOR_TEMP", "") | int(-999) %}
+        {% set fmt = device_state.get("_outdoor_temp_format", "auto") %}
+        {% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}
+        {% set is_f_bit = oc >= 0 and (oc // 4) % 2 == 1 %}
+        {% if raw == -999 %}None{% elif fmt == "celsius_offset" %}{{ raw - 55 }}{% elif fmt == "fahrenheit" %}{{ ((raw - 32) * 5 / 9) | round(1) }}{% elif raw >= 128 %}{{ (((raw - 128) - 32) * 5 / 9) | round(1) }}{% elif is_f_bit %}{{ ((raw - 32) * 5 / 9) | round(1) }}{% else %}{{ raw - 55 }}{% endif %}
       # Home Assistant metadata
       device_class: "temperature"
       unit_of_measurement: "°C"
       state_class: "measurement"
       # Validation
       validation_template: '{% if "AC_OUTDOOR_TEMP" in device_state %}valid{% endif %}'
+    humidity:
+      type: number
+      name: "Humidity"
+      status_template: >-
+        {% set raw = device_state.get("AC_ADD_HUMIDI", -1) | float(-1) %}
+        {% if raw < 0 or raw > 100 %}None{% else %}{{ raw | round(0) | int }}{% endif %}
+      device_class: "humidity"
+      unit_of_measurement: "%"
+      state_class: "measurement"
+      validation_template: >-
+        {% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}
+        {% set raw = device_state.get("AC_ADD_HUMIDI", -1) | float(-1) %}
+        {% if "AC_ADD_HUMIDI" in device_state and raw >= 0 and raw <= 100 and (oc < 0 or (oc // 2048) % 2 == 1) %}valid{% endif %}
     used_time:
       type: number
       name: "Usage Time"
       entity_category: diagnostic
-      # Logic: (device_state.AC_ADD2_USEDTIME | float(0)) / 60
-      # Converts minutes to hours.
+      # Logic: (device_state.AC_ADD2_USEDTIME | float(-1)) / 10
+      # Converts tenths of an hour to hours; negative values indicate disabled/no data.
       status_template: >-
-        {% set raw = device_state.get("AC_ADD2_USEDTIME", 0) | float(0) %}
+        {% set raw = device_state.get("AC_ADD2_USEDTIME", -1) | float(-1) %}
         {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
         {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
         {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
-        {% if raw == 0 and boot_zero %}None{% else %}{{ (raw / 60) | round(2) }}{% endif %}
+        {% if raw < 0 or (raw == 0 and boot_zero) %}None{% else %}{{ (raw / 10) | round(1) }}{% endif %}
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
       state_class: "total_increasing"
       # Validation
-      validation_template: '{% if "AC_ADD2_USEDTIME" in device_state %}valid{% endif %}'
+      validation_template: >-
+        {% set raw = device_state.get("AC_ADD2_USEDTIME", -1) | float(-1) %}
+        {% if "AC_ADD2_USEDTIME" in device_state and raw >= 0 %}valid{% endif %}
     filter_use_time:
       type: number
       name: "Filter Usage Time"
       entity_category: diagnostic
-      # Logic: (device_state.AC_ADD2_FILTER_USE_TIME | float(0)) / 10
+      # Logic: (device_state.AC_ADD2_FILTER_USE_TIME | float(-1)) / 10
+      # Converts tenths of an hour to hours; values < 0 or >= 10000 (1000 h sentinel) indicate unsupported filter tracking.
       status_template: >-
-        {% set raw = device_state.get("AC_ADD2_FILTER_USE_TIME", 0) | float(0) %}
+        {% set raw = device_state.get("AC_ADD2_FILTER_USE_TIME", -1) | float(-1) %}
         {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
         {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
         {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
-        {% if raw == 0 and boot_zero %}None{% else %}{{ (raw / 10) | round(1) }}{% endif %}
+        {% if raw < 0 or raw >= 10000 or (raw == 0 and boot_zero) %}None{% else %}{{ (raw / 10) | round(1) }}{% endif %}
       # Home Assistant metadata
       device_class: "duration"
       unit_of_measurement: "h"
       state_class: "measurement"
       # Validation
-      validation_template: '{% if "AC_ADD2_FILTER_USE_TIME" in device_state %}valid{% endif %}'
+      validation_template: >-
+        {% set raw = device_state.get("AC_ADD2_FILTER_USE_TIME", -1) | float(-1) %}
+        {% if "AC_ADD2_FILTER_USE_TIME" in device_state and raw >= 0 and raw < 10000 %}valid{% endif %}
+    filter_life:
+      type: number
+      name: "Filter Life"
+      entity_category: diagnostic
+      # Remaining filter life percentage from AC_ADD2_FILTER_USE_TIME (tenths of hour) and AC_ADD2_FILTERTIME (hours).
+      status_template: >-
+        {% set used = device_state.get("AC_ADD2_FILTER_USE_TIME", -1) | float(-1) %}
+        {% set total = device_state.get("AC_ADD2_FILTERTIME", -1) | float(-1) %}
+        {% set pv = device_state.get("AC_ADD2_PANEL_VERSION") %}
+        {% set ov = device_state.get("AC_ADD2_OUT_VERSION") %}
+        {% set boot_zero = (pv is not none and (pv | string | trim | replace("0", "")) == "") or (ov is not none and (ov | string | trim | replace("0", "")) == "") %}
+        {% if used < 0 or used >= 10000 or total <= 0 or (used / 10) > total or (used == 0 and boot_zero) %}None{% else %}{{ ((1 - (used / 10) / total) * 100) | round(0) | int }}{% endif %}
+      unit_of_measurement: "%"
+      state_class: "measurement"
+      validation_template: >-
+        {% set used = device_state.get("AC_ADD2_FILTER_USE_TIME", -1) | float(-1) %}
+        {% set total = device_state.get("AC_ADD2_FILTERTIME", -1) | float(-1) %}
+        {% if "AC_ADD2_FILTER_USE_TIME" in device_state and "AC_ADD2_FILTERTIME" in device_state and used >= 0 and used < 10000 and total > 0 and (used / 10) <= total %}valid{% endif %}
+    device_clock:
+      type: string
+      name: "Device Clock"
+      entity_category: diagnostic
+      device_class: "timestamp"
+      status_template: '{{ device_state.get("_device_clock") }}'
+      validation_template: '{% if "_device_clock" in device_state and device_state.get("_device_clock") %}valid{% endif %}'
+    error_code:
+      type: string
+      name: "Error Code"
+      entity_category: diagnostic
+      status_template: >-
+        {% set raw = device_state.get("AC_FUN_ERROR") %}
+        {% set v = (raw | string | trim) if raw is not none else "" %}
+        {% if not v or v.upper() in ("NULL", "0") %}OK{% else %}{{ v }}{% endif %}
+      validation_template: '{% if "AC_FUN_ERROR" in device_state %}valid{% endif %}'
     wifi_connection_status:
       type: string
       name: "Wifi Connection Status"
@@ -303,4 +467,4 @@ device:
       status_template: '{{ device_state.AC_ADD_SPI | lower }}'
       device_class: "enum"
       options: ["on", "off"]
-      validation_template: '{% if "AC_ADD_SPI" in device_state %}valid{% endif %}'
+      validation_template: '{% set oc = device_state.get("AC_ADD2_OPTIONCODE", -1) | int(-1) %}{% if "AC_ADD_SPI" in device_state and (oc < 0 or (oc // 2) % 2 == 1) %}valid{% endif %}'

@@ -25,6 +25,7 @@ from .const import (
     CONF_CONN_METHOD,
     CONF_DEVICE_TYPE,
     CONF_ENABLE_POLLING,
+    CONF_OUTDOOR_TEMP_FORMAT,
     CONF_POLL_INTERVAL,
     CONF_TARGET_TEMP_STEP,
     CONF_TEMP_NATIVE_CURRENT,
@@ -34,9 +35,14 @@ from .const import (
     CONN_METHOD_REQUESTS,
     DEFAULT_CONF_TEMP_UNIT,
     DEFAULT_ENABLE_POLLING,
+    DEFAULT_OUTDOOR_TEMP_FORMAT,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_TARGET_TEMP_STEP,
     DEVICE_TYPE_AIOHTTP_SUPPORTED,
+    DEVICE_TYPE_SAMSUNG_2878,
+    OUTDOOR_TEMP_FORMAT_AUTO,
+    OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET,
+    OUTDOOR_TEMP_FORMAT_FAHRENHEIT,
 )
 from .helpers import format_poll_interval, validate_poll_interval
 
@@ -126,6 +132,35 @@ class OptionsFlowHandler(OptionsFlowWithReload):
                         mode=SelectSelectorMode.DROPDOWN,
                         translation_key="connection_method",
                     )
+                )
+            )
+
+        if data.get(CONF_DEVICE_TYPE) == DEVICE_TYPE_SAMSUNG_2878:
+            opt_outdoor = options.get(
+                CONF_OUTDOOR_TEMP_FORMAT,
+                data.get(CONF_OUTDOOR_TEMP_FORMAT, DEFAULT_OUTDOOR_TEMP_FORMAT),
+            )  # pragma: no mutate
+
+            schema_dict[
+                probatio.Optional(CONF_OUTDOOR_TEMP_FORMAT, default=opt_outdoor)
+            ] = SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        SelectOptionDict(
+                            value=OUTDOOR_TEMP_FORMAT_AUTO,
+                            label="Auto (detect from unit)",
+                        ),
+                        SelectOptionDict(
+                            value=OUTDOOR_TEMP_FORMAT_CELSIUS_OFFSET,
+                            label="Celsius offset (raw - 55)",
+                        ),
+                        SelectOptionDict(
+                            value=OUTDOOR_TEMP_FORMAT_FAHRENHEIT,
+                            label="Fahrenheit (raw °F)",
+                        ),
+                    ],
+                    mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="outdoor_temp_format",
                 )
             )
 

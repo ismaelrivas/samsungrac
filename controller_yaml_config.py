@@ -8,6 +8,7 @@ from typing import Any
 
 import probatio
 
+from homeassistant.components.climate import ATTR_MAX_TEMP, ATTR_MIN_TEMP
 from homeassistant.const import ATTR_ENTITY_ID, ATTR_NAME, ATTR_TEMPERATURE
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util.yaml import load_yaml
@@ -488,7 +489,7 @@ class YamlConfigLoader:
                         prop_id = prop_instance.id
                     except AttributeError:
                         prop_id = None
-                    if prop_id == ATTR_TEMPERATURE:
+                    if prop_id in (ATTR_TEMPERATURE, ATTR_MIN_TEMP, ATTR_MAX_TEMP):
                         prop_instance.set_device_unit(native_target_unit)
                     else:
                         prop_instance.set_device_unit(native_current_unit)

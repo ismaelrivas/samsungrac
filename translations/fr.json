@@ -1,5 +1,6 @@
 {
     "config": {
+        "flow_title": "{name}",
         "step": {
             "user": {
                 "title": "Sélectionner le type d'appareil",
@@ -144,6 +145,14 @@
                     "token": "Jeton d'authentification mis à jour.",
                     "cert": "Chemin du fichier de certificat mis à jour."
                 }
+            },
+            "dhcp_confirm": {
+                "title": "Climatiseur Samsung Découvert",
+                "description": "Un climatiseur Samsung a été découvert sur votre réseau à l'adresse **{ip_address}** (MAC `{mac}`, profil `{device_type}`).\n\nSouhaitez-vous le configurer maintenant ?"
+            },
+            "save_token": {
+                "title": "Jeton Obtenu",
+                "description": "Le jeton d'accès pour l'appareil à **{ip_address}** a été obtenu et vérifié avec succès.\n\nConservez ce jeton en lieu sûr afin de pouvoir le coller directement si vous réajoutez l'appareil sans répéter l'appairage physique :\n\n```\n{token}\n```\n\nCliquez sur **Valider** pour terminer la configuration."
             }
         },
         "progress": {
@@ -185,7 +194,8 @@
             "unknown_error": "Une erreur inattendue a forcé l'interruption du processus de configuration.",
             "reauth_successful": "La réauthentification a réussi. Votre appareil est prêt à être utilisé.",
             "reconfigure_successful": "Les paramètres de réseau et de connectivité de l'appareil ont été mis à jour avec succès.",
-            "unique_id_mismatch": "L'appareil ne correspond pas à l'appareil configuré précédemment."
+            "unique_id_mismatch": "L'appareil ne correspond pas à l'appareil configuré précédemment.",
+            "not_samsung_ac": "L'appareil découvert ne répond pas sur les ports de contrôle des climatiseurs Samsung (2878 ou 8888)."
         }
     },
     "options": {
@@ -199,7 +209,8 @@
                     "enable_polling": "Activer l'interrogation périodique",
                     "target_temperature_step": "Pas de température cible",
                     "temp_native_current": "Unité de température actuelle native",
-                    "temp_native_target": "Unité de température cible native"
+                    "temp_native_target": "Unité de température cible native",
+                    "outdoor_temp_format": "Format de Température Extérieure"
                 },
                 "data_description": {
                     "connection_method": "Moteur de communication : aiohttp (moderne), raw socket (Wi-Fi instable) ou requests (hérité).",
@@ -207,7 +218,8 @@
                     "enable_polling": "Activer l'interrogation périodique en arrière-plan de l'état de l'appareil.",
                     "target_temperature_step": "Granularité d'ajustement de la température pour les commandes de l'interface.",
                     "temp_native_current": "Unité de température signalée par le capteur de l'appareil.",
-                    "temp_native_target": "Unité de température attendue par l'appareil pour les consignes."
+                    "temp_native_target": "Unité de température attendue par l'appareil pour les consignes.",
+                    "outdoor_temp_format": "Encodage de la température extérieure pour les unités port 2878 (Automatique détecte les capacités de l'unité, ou forcer Décalage Celsius / Fahrenheit)."
                 }
             }
         },
@@ -279,7 +291,7 @@
         },
         "samsung_2878_frequent_disconnections": {
             "title": "{device_name} - Déconnexions fréquentes ({ip_address})",
-            "description": "L'appareil Samsung (Port 2878) **{device_name}** à l'adresse **{ip_address}** se déconnecte de manière répétée.\n\nSamsung a définitivement fermé l'ancien service cloud **Samsung Smart Appliance** le **1er décembre 2026**, ce qui peut provoquer une boucle de réinitialisation Wi-Fi d'environ 30 secondes sur les unités de 2012 à 2015 lorsqu'elles tentent de joindre ces serveurs.\n\nComme cette intégration fonctionne 100 % en local sur le réseau LAN, vous pouvez arrêter cette boucle en bloquant `{domain_s1}` et `{domain_www}` dans votre DNS local (AdGuard Home / Pi-hole en renvoyant `NXDOMAIN`) ou en bloquant l'accès Internet sortant (WAN) pour `{ip_address}` sur votre routeur tout en conservant l'accès LAN.\n\nCet avertissement disparaîtra automatiquement dès que la connexion redeviendra stable."
+            "description": "L'appareil Samsung (Port 2878) **{device_name}** à l'adresse **{ip_address}** se déconnecte de manière répétée.\n\nSamsung a définitivement fermé l'ancien service cloud **Samsung Smart Appliance** le **1er décembre 2026**, ce qui peut provoquer une boucle de réinitialisation Wi-Fi d'environ 30 secondes sur les unités de 2012 à 2015 lorsqu'elles tentent de joindre ces serveurs.\n\nComme cette intégration fonctionne 100 % en local sur le réseau LAN, vous pouvez arrêter cette boucle proprement en exécutant l'application complémentaire Home Assistant **Samsung AC Keepalive** (ou le répondeur Docker) avec des réécritures DNS locales (voir la documentation de l'intégration), ou en solution de repli en bloquant `{domain_s1}` et `{domain_www}` dans votre DNS local (AdGuard Home / Pi-hole en renvoyant `NXDOMAIN`) ou en bloquant l'accès Internet sortant (WAN) pour `{ip_address}` sur votre routeur tout en conservant l'accès LAN.\n\nCet avertissement disparaîtra automatiquement dès que la connexion redeviendra stable."
         },
         "auto_healing_raw": {
             "title": "Mode de connexion mis à jour ({device_name})",
@@ -310,6 +322,13 @@
                 "aiohttp": "Moderne (aiohttp - Recommandé)",
                 "raw": "Robusto (Raw socket - Pour Wi-Fi instable)"
             }
+        },
+        "outdoor_temp_format": {
+            "options": {
+                "auto": "Automatique (détecté sur l'appareil)",
+                "celsius_offset": "Décalage Celsius (brut - 55)",
+                "fahrenheit": "Fahrenheit (brut °F)"
+            }
         }
     },
     "common": {
@@ -322,7 +341,19 @@
                 "state_attributes": {
                     "preset_mode": {
                         "state": {
-                            "wind_free": "WindFree"
+                            "wind_free": "WindFree",
+                            "dlight_cool": "Dlight Cool"
+                        }
+                    },
+                    "swing_mode": {
+                        "state": {
+                            "indirect": "Indirect",
+                            "direct": "Direct",
+                            "center": "Centre",
+                            "wide": "Large",
+                            "left": "Gauche",
+                            "right": "Droite",
+                            "long": "Long"
                         }
                     }
                 }
@@ -334,6 +365,9 @@
             },
             "outdoor_temperature": {
                 "name": "Température Extérieure"
+            },
+            "humidity": {
+                "name": "Humidité"
             },
             "filter_clean_alarm": {
                 "name": "Alarme Nettoyage Filtre",
@@ -370,6 +404,12 @@
             },
             "filter_use_time": {
                 "name": "Temps d'Utilisation Filtre"
+            },
+            "filter_life": {
+                "name": "Durée de Vie du Filtre"
+            },
+            "device_clock": {
+                "name": "Horloge de l'Appareil"
             },
             "wifi_connection_status": {
                 "name": "État Connexion Wi-Fi"
@@ -413,6 +453,18 @@
             },
             "beep": {
                 "name": "Bip"
+            },
+            "light": {
+                "name": "Éclairage de l'Écran"
+            },
+            "sterilize": {
+                "name": "Stériliser"
+            },
+            "smart_on": {
+                "name": "Allumage Intelligent"
+            },
+            "weather": {
+                "name": "Météo"
             }
         }
     }
