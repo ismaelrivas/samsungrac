@@ -92,7 +92,7 @@ jobs:
             custom_components/climate_ip/.github/workflows/ci.yml
 
       - name: Install mypy and typing dependencies
-        run: uv pip install mypy==1.20.2 "pytest-homeassistant-custom-component>=0.13.375" "icmplib>=3.0.4" types-requests
+        run: uv pip install mypy==1.20.2 "pytest-homeassistant-custom-component==0.13.375" "habluetooth==7.1.2" "icmplib>=3.0.4" types-requests==2.33.0.20260408
 
       - name: Run mypy
         env:
@@ -121,7 +121,7 @@ jobs:
             custom_components/climate_ip/.github/workflows/ci.yml
 
       - name: Install test dependencies
-        run: uv pip install "pytest-homeassistant-custom-component>=0.13.375" "icmplib>=3.0.4"
+        run: uv pip install "pytest-homeassistant-custom-component==0.13.375" "habluetooth==7.1.2" "icmplib>=3.0.4"
 
       - name: Run pytest with coverage
         env:
