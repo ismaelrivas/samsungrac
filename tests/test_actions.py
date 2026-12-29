@@ -3,6 +3,7 @@
 
 import asyncio
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
@@ -59,9 +60,16 @@ async def test_set_property_action(hass: HomeAssistant) -> None:
     entity.async_write_ha_state = MagicMock()
 
     mock_coordinator.controller.operations = ["AC_FUN_POWER"]
-    hass.async_create_task.side_effect = lambda coro, **kw: asyncio.create_task(coro)
+    scheduled_tasks: list[asyncio.Task[Any]] = []
+
+    def _schedule_task(coro: Any, **_kw: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        scheduled_tasks.append(task)
+        return task
+
+    hass.async_create_task.side_effect = _schedule_task
     await entity.async_service_set_property("AC_FUN_POWER", "On")
-    await asyncio.sleep(0)
+    await asyncio.gather(*scheduled_tasks)
 
     mock_coordinator.async_set_property.assert_awaited_once_with("AC_FUN_POWER", "On")
 

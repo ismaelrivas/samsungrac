@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    name: Ruff & Package Sanity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          path: custom_components/climate_ip
+
+      - name: Set up uv and Python 3.14
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+          no-project: true
+          enable-cache: true
+          cache-dependency-glob: |
+            custom_components/climate_ip/pyproject.toml
+            custom_components/climate_ip/.github/workflows/ci.yml
+
+      - name: Install Ruff
+        run: uv pip install ruff==0.15.10
+
+      - name: Run Ruff check
+        run: ruff check --config custom_components/climate_ip/pyproject.toml custom_components/climate_ip
+
+      - name: Run Ruff format check
+        run: ruff format --config custom_components/climate_ip/pyproject.toml --check custom_components/climate_ip
+
+      - name: Dry-run HACS release ZIP
+        run: |
+          python custom_components/climate_ip/.github/scripts/build_release_zip.py -o /tmp/climate_ip_ci.zip
+          python - <<'PY'
+          import json
+          import pathlib
+          import zipfile
+
+          zip_path = pathlib.Path("/tmp/climate_ip_ci.zip")
+          with zipfile.ZipFile(zip_path) as zf:
+              names = set(zf.namelist())
+              required = {"manifest.json", "config_flow_dhcp.py", "__init__.py"}
+              missing = required - names
+              assert not missing, f"Missing required files in ZIP: {missing}"
+              forbidden = [
+                  n
+                  for n in names
+                  if n.startswith(("tests/", "archive/", "copias/", ".github/"))
+                  or n in {"pyproject.toml", "LICENSE", "TODO.md", "CHANGELOG.md", "README.md"}
+              ]
+              assert not forbidden, f"Forbidden files found in ZIP: {forbidden}"
+              version = json.loads(zf.read("manifest.json"))["version"]
+              print(f"Release ZIP OK: {len(names)} files, version={version}")
+          zip_path.unlink(missing_ok=True)
+          PY
+
+  mypy:
+    name: Type Check (mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          path: custom_components/climate_ip
+
+      - name: Set up uv and Python 3.14
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+          no-project: true
+          enable-cache: true
+          cache-dependency-glob: |
+            custom_components/climate_ip/manifest.json
+            custom_components/climate_ip/pyproject.toml
+            custom_components/climate_ip/.github/workflows/ci.yml
+
+      - name: Install mypy and typing dependencies
+        run: uv pip install mypy==1.20.2 "pytest-homeassistant-custom-component>=0.13.375" icmplib==3.0.4 types-requests
+
+      - name: Run mypy
+        env:
+          MYPYPATH: .
+        run: mypy --config-file custom_components/climate_ip/pyproject.toml custom_components/climate_ip
+
+  pytest:
+    name: Tests & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          path: custom_components/climate_ip
+
+      - name: Set up uv and Python 3.14
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+          no-project: true
+          enable-cache: true
+          cache-dependency-glob: |
+            custom_components/climate_ip/manifest.json
+            custom_components/climate_ip/pyproject.toml
+            custom_components/climate_ip/.github/workflows/ci.yml
+
+      - name: Install test dependencies
+        run: uv pip install "pytest-homeassistant-custom-component>=0.13.375" icmplib==3.0.4
+
+      - name: Run pytest with coverage
+        env:
+          PYTHONPATH: .
+        run: |
+          pytest custom_components/climate_ip/tests \
+            -c custom_components/climate_ip/pytest.ini \
+            -o pythonpath=. \
+            -o cache_dir=/tmp/pytest_cache \
+            -n auto -p no:randomly \
+            --cov=custom_components.climate_ip \
+            --cov-config=custom_components/climate_ip/setup.cfg \
+            --cov-report=term-missing:skip-covered \
+            --cov-report=json:/tmp/climate_ip_cov.json
+
+      - name: Enforce coverage thresholds
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/climate_ip_cov.json").read_text(encoding="utf-8"))
+          total = data["totals"]["percent_covered"]
+          print(f"Total coverage: {total:.2f}% (min 95.00%)")
+          assert total >= 95.0, f"Total coverage {total:.2f}% is below 95.00%"
+
+          required_full = {"config_flow.py", "diagnostics.py"}
+          for fname, info in data["files"].items():
+              path = Path(fname)
+              if "tests" in path.parts:
+                  continue
+              if path.name in required_full:
+                  pct = info["summary"]["percent_covered"]
+                  print(f"{path.name}: {pct:.2f}% (min 100.00%)")
+                  assert pct >= 100.0, (
+                      f"{path.name} coverage {pct:.2f}% < 100% "
+                      f"(missing lines: {info.get('missing_lines', [])[:20]})"
+                  )
+          PY
+
+  hassfest:
+    name: Hassfest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository as custom_components/climate_ip
+        uses: actions/checkout@v7
+        with:
+          path: custom_components/climate_ip
+
+      - name: Run hassfest validation
+        uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    name: HACS Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Run HACS validation
+        uses: hacs/action@main
+        with:
+          category: integration
+          comment: false

@@ -617,15 +617,17 @@ async def test_02_debouncer_in_flight_completion_and_burst_coalescence() -> None
         ):
             coord.hass.loop.now = 200.0
             event_wire = asyncio.Event()
+            wire_started = asyncio.Event()
 
             async def _wire_command(*_args: Any, **_kwargs: Any) -> bool:
+                wire_started.set()
                 await event_wire.wait()
                 return True
 
             task1 = asyncio.create_task(
                 debouncer.async_execute("fan_mode", _wire_command, val="low")
             )
-            await asyncio.sleep(0)
+            await wire_started.wait()
             assert "fan_mode" in debouncer._in_flight
             assert "fan_mode" not in debouncer._pending_payloads
 

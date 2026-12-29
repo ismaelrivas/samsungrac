@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from datetime import timedelta
 import inspect
 import json
 import logging
@@ -9,9 +10,11 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import time
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import jinja2
 import pytest
 
@@ -61,6 +64,22 @@ from custom_components.climate_ip.samsung_2878 import (
 )
 from homeassistant.const import CONF_IP_ADDRESS, CONF_MAC, CONF_PORT, CONF_TOKEN
 from homeassistant.helpers.issue_registry import IssueSeverity
+
+_TEST_SYNC_TIMEOUT = 5.0
+
+
+async def _start_blocking_task() -> asyncio.Task[None]:
+    """Start a background task guaranteed to be suspended on an Event wait."""
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def _run() -> None:
+        started.set()
+        await blocker.wait()
+
+    task = asyncio.create_task(_run())
+    await started.wait()
+    return task
 
 
 def _make_safe_writer() -> MagicMock:
@@ -609,8 +628,10 @@ async def test_01c_connection_manager_task_and_queue_guards(
         ),
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     connection._reader.read.assert_called_once_with(8192)
     assert mock_task.cancelled()
@@ -643,8 +664,10 @@ async def test_01c_connection_manager_task_and_queue_guards(
         ),
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     assert mock_cmd.await_count == 2
     assert mock_cmd.call_args.args[0] is not None
@@ -686,8 +709,10 @@ async def test_01c_connection_manager_task_and_queue_guards(
         ),
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     mock_cmd_idle.assert_not_called()
     assert idle_q_task.cancelled()
@@ -744,10 +769,9 @@ async def test_lifecycle_start_stop_and_track_task(
         assert connection._manager_task == "new_mgr_task"
         mock_ct.assert_called_once_with("mgr_coro")
 
-    # stop_listening cancels real sleeping manager task (hits except CancelledError)
+    # stop_listening cancels real blocking manager task (hits except CancelledError)
     # and cancels only unfinished background tasks
-    connection._manager_task = asyncio.create_task(asyncio.sleep(60))
-    await asyncio.sleep(0)
+    connection._manager_task = await _start_blocking_task()
     task_done = MagicMock()
     task_done.done.return_value = True
     task_pending = MagicMock()
@@ -776,8 +800,7 @@ async def test_close_connection_edge_cases(connection: ConnectionSamsung2878) ->
     assert connection._is_ready.is_set()
 
     # 2. Only _read_task set (unfinished) -> cancels it and clears _is_ready
-    pending_read = asyncio.create_task(asyncio.sleep(60))
-    await asyncio.sleep(0)
+    pending_read = await _start_blocking_task()
     connection._read_task = pending_read
     await connection._close_connection()
     assert not connection._is_ready.is_set()
@@ -816,9 +839,19 @@ async def test_close_connection_edge_cases(connection: ConnectionSamsung2878) ->
     writer_err = _make_safe_writer()
     writer_err.close.side_effect = ConnectionResetError("reset")
     connection._writer = writer_err
+    orig_acquire = connection._close_lock.acquire
+    close_waiting = asyncio.Event()
+
+    async def _tracking_acquire() -> bool:
+        close_waiting.set()
+        return await orig_acquire()
+
     async with connection._close_lock:
-        queued_close = asyncio.create_task(connection._close_connection())
-        await asyncio.sleep(0)
+        with patch.object(
+            connection._close_lock, "acquire", side_effect=_tracking_acquire
+        ):
+            queued_close = asyncio.create_task(connection._close_connection())
+            await close_waiting.wait()
     await queued_close
     assert connection._writer is None
 
@@ -1745,6 +1778,7 @@ def _failed_future(err: Exception) -> asyncio.Future[bytes]:
 def test_force_unavailability_if_needed(
     connection: ConnectionSamsung2878,
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Verify retry/grace thresholds, single callback dispatch, and suppression rules."""
     sig = inspect.signature(ConnectionSamsung2878._force_unavailability_if_needed)
@@ -1762,62 +1796,60 @@ def test_force_unavailability_if_needed(
     connection._controller = ctrl
     connection._initial_connection_done = True
 
-    with patch(
-        "custom_components.climate_ip.samsung_2878.time.monotonic", return_value=110.0
-    ):
-        # 1. retries == 2 but elapsed < OFFLINE_GRACE_SECONDS (10s < 30s) -> no action
-        connection._disconnected_since = 100.0
-        connection._reconnect_retries = 2
-        connection._force_unavailability_if_needed("Network")
-        ctrl.on_offline_callback.assert_not_called()
-        ctrl.on_connection_failed_callback.assert_not_called()
-        assert connection._persistent_offline_err_logged is False
+    freezer.move_to("2026-01-01 00:00:00+00:00")
+    t0 = time.monotonic()
+    freezer.tick(timedelta(seconds=10))
 
-        # 2. retries == 1 even after grace elapsed -> no action
-        connection._disconnected_since = 50.0
-        connection._reconnect_retries = 1
-        connection._force_unavailability_if_needed("Network")
-        ctrl.on_offline_callback.assert_not_called()
-        ctrl.on_connection_failed_callback.assert_not_called()
-        assert connection._persistent_offline_err_logged is False
+    # 1. retries == 2 but elapsed < OFFLINE_GRACE_SECONDS (10s < 30s) -> no action
+    connection._disconnected_since = t0
+    connection._reconnect_retries = 2
+    connection._force_unavailability_if_needed("Network")
+    ctrl.on_offline_callback.assert_not_called()
+    ctrl.on_connection_failed_callback.assert_not_called()
+    assert connection._persistent_offline_err_logged is False
+
+    # 2. retries == 1 even after grace elapsed -> no action
+    connection._disconnected_since = t0 - OFFLINE_GRACE_SECONDS
+    connection._reconnect_retries = 1
+    connection._force_unavailability_if_needed("Network")
+    ctrl.on_offline_callback.assert_not_called()
+    ctrl.on_connection_failed_callback.assert_not_called()
+    assert connection._persistent_offline_err_logged is False
 
     # 3. Initial setup (_initial_connection_done=False) once threshold met -> only failed callback
-    with patch(
-        "custom_components.climate_ip.samsung_2878.time.monotonic",
-        return_value=100.0 + OFFLINE_GRACE_SECONDS,
-    ):
-        connection._disconnected_since = 100.0
-        connection._reconnect_retries = 2
-        connection._initial_connection_done = False
-        connection._force_unavailability_if_needed("Network")
-        ctrl.on_offline_callback.assert_not_called()
-        ctrl.on_connection_failed_callback.assert_called_once()
-        assert connection._persistent_offline_err_logged is True
+    freezer.tick(timedelta(seconds=OFFLINE_GRACE_SECONDS - 10))
+    connection._disconnected_since = t0
+    connection._reconnect_retries = 2
+    connection._initial_connection_done = False
+    connection._force_unavailability_if_needed("Network")
+    ctrl.on_offline_callback.assert_not_called()
+    ctrl.on_connection_failed_callback.assert_called_once()
+    assert connection._persistent_offline_err_logged is True
 
-        # 4. Established connection with retries==2 and elapsed>=30s -> WARNING and ONLY on_offline_callback
-        connection._persistent_offline_err_logged = False
-        connection._initial_connection_done = True
-        ctrl.on_connection_failed_callback.reset_mock()
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            connection._force_unavailability_if_needed("Service")
-        ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
-        ctrl.on_connection_failed_callback.assert_not_called()
-        assert connection._persistent_offline_err_logged is True
-        offline_records = [
-            r
-            for r in caplog.records
-            if "is persistently offline. Forcing frontend unavailability." in r.message
-        ]
-        assert len(offline_records) == 1
-        assert offline_records[0].levelno == logging.WARNING
-
-        # 5. Repeat call while already logged fires neither callback
-        ctrl.on_offline_callback.reset_mock()
-        ctrl.on_connection_failed_callback.reset_mock()
+    # 4. Established connection with retries==2 and elapsed>=30s -> WARNING and ONLY on_offline_callback
+    connection._persistent_offline_err_logged = False
+    connection._initial_connection_done = True
+    ctrl.on_connection_failed_callback.reset_mock()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
         connection._force_unavailability_if_needed("Service")
-        ctrl.on_offline_callback.assert_not_called()
-        ctrl.on_connection_failed_callback.assert_not_called()
+    ctrl.on_offline_callback.assert_called_once_with(OFFLINE_PANIC_MSG)
+    ctrl.on_connection_failed_callback.assert_not_called()
+    assert connection._persistent_offline_err_logged is True
+    offline_records = [
+        r
+        for r in caplog.records
+        if "is persistently offline. Forcing frontend unavailability." in r.message
+    ]
+    assert len(offline_records) == 1
+    assert offline_records[0].levelno == logging.WARNING
+
+    # 5. Repeat call while already logged fires neither callback
+    ctrl.on_offline_callback.reset_mock()
+    ctrl.on_connection_failed_callback.reset_mock()
+    connection._force_unavailability_if_needed("Service")
+    ctrl.on_offline_callback.assert_not_called()
+    ctrl.on_connection_failed_callback.assert_not_called()
 
     # 6. Fallback to on_connection_failed_callback when on_offline_callback is None; MAX_RECONNECT_RETRIES threshold
     connection._persistent_offline_err_logged = False
@@ -2048,7 +2080,9 @@ async def test_connection_manager_loop_branches(
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
     assert mock_reconn.await_count == 2
 
     # 2. Writer alive, _reader missing -> closes connection, reconnects, and continues
@@ -2068,7 +2102,9 @@ async def test_connection_manager_loop_branches(
         ),
         pytest.raises(asyncio.CancelledError),
     ):
-        await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        await asyncio.wait_for(
+            connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+        )
     assert mock_reconn2.await_count == 2
 
     # 3. Buffer retention across iterations and reset on disconnect (None)
@@ -2104,8 +2140,10 @@ async def test_connection_manager_loop_branches(
         ),
         patch.object(connection, "_close_connection", new_callable=AsyncMock),
     ):
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     assert [c.args[0] for c in mock_proc_read.call_args_list] == [
         b"",
@@ -2151,8 +2189,10 @@ async def test_connection_manager_loop_branches(
     ):
         # Set pending_future before OSError iteration via sleep side effect check
         connection._pending_future = None
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     mock_proc_cmd.assert_has_awaits([call(fake_q_task), call(fake_q_task)])
     assert fake_r_task.cancelled() is True
@@ -2188,7 +2228,9 @@ async def test_connection_manager_loop_branches(
         ) as mock_mgr_sleep,
         contextlib.suppress(asyncio.CancelledError),
     ):
-        await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        await asyncio.wait_for(
+            connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+        )
     assert pending_cmd_fut.done()
     assert isinstance(pending_cmd_fut.exception(), OSError)
     assert connection._pending_future is None
@@ -2242,7 +2284,9 @@ async def test_connection_manager_loop_branches(
             ),
             contextlib.suppress(asyncio.CancelledError),
         ):
-            await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+            await asyncio.wait_for(
+                connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+            )
 
     assert stale_pending.done()
     assert isinstance(stale_pending.exception(), CannotConnect)
@@ -2284,7 +2328,9 @@ async def test_connection_manager_loop_branches(
         ),
         pytest.raises(asyncio.CancelledError),
     ):
-        await asyncio.wait_for(connection._connection_manager(), timeout=0.05)
+        await asyncio.wait_for(
+            connection._connection_manager(), timeout=_TEST_SYNC_TIMEOUT
+        )
 
     assert sleep_calls == [2, 0.05]
     assert mock_proc_read_eof.await_count == 2
@@ -2295,6 +2341,7 @@ async def test_connection_manager_loop_branches(
     connection._cmd_queue = asyncio.Queue()
     connection._pending_future = None
     read_started = asyncio.Event()
+    queue_task_created = asyncio.Event()
     read_trigger: asyncio.Future[bytes] = asyncio.Future()
 
     async def _gated_read(_size: int) -> bytes:
@@ -2309,14 +2356,11 @@ async def test_connection_manager_loop_branches(
     def _spy_outer_create(coro: Any) -> asyncio.Task[Any]:
         t = orig_create(coro)
         outer_tasks.append(t)
+        if len(outer_tasks) >= 2:
+            queue_task_created.set()
         return t
 
-    orig_sleep = asyncio.sleep
-
     async def _outer_sleep(delay: Any) -> None:
-        if delay == 0:
-            await orig_sleep(0)
-            return
         outer_sleeps.append(delay)
 
     async def _proc_read_and_cancel_outer(_buf: bytes) -> None:
@@ -2340,10 +2384,10 @@ async def test_connection_manager_loop_branches(
     ):
         mgr_outer = orig_create(connection._connection_manager())
         await read_started.wait()
-        await asyncio.sleep(0)
+        await queue_task_created.wait()
         read_trigger.set_result(b"eof")
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(mgr_outer, timeout=0.05)
+            await asyncio.wait_for(mgr_outer, timeout=_TEST_SYNC_TIMEOUT)
     assert outer_sleeps == [2]
 
     # 8. Self-healing: skips cancelled queued command, clears done _pending_future, resolves valid command
@@ -2394,7 +2438,7 @@ async def test_connection_manager_loop_branches(
         ),
     ):
         mgr_task = asyncio.create_task(connection._connection_manager())
-        await asyncio.wait_for(valid_fut, timeout=0.05)
+        await asyncio.wait_for(valid_fut, timeout=_TEST_SYNC_TIMEOUT)
         mgr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await mgr_task
@@ -2424,7 +2468,8 @@ async def test_async_execute_complete(
         pytest.raises(CannotConnect, match="Client not ready"),
     ):
         await asyncio.wait_for(
-            connection.async_execute(None, None, "<Cmd/>", None), timeout=0.05
+            connection.async_execute(None, None, "<Cmd/>", None),
+            timeout=_TEST_SYNC_TIMEOUT,
         )
     connection.start_listening.assert_called_once()
     assert not any("Waiting up to" in str(c.args[0]) for c in mock_dbg.call_args_list)
@@ -2450,21 +2495,22 @@ async def test_async_execute_complete(
         for c in mock_dbg2.call_args_list
     )
 
-    # Shrink COMMAND_TIMEOUT for remaining in-memory tests so hang mutants fail in 10ms
-    monkeypatch.setattr(samsung_module, "COMMAND_TIMEOUT", 0.01)
+    # Shrink COMMAND_TIMEOUT for remaining in-memory tests so hang mutants fail promptly
+    monkeypatch.setattr(samsung_module, "COMMAND_TIMEOUT", 1.0)
 
     # 3. Ready connection does NOT log handshake wait (even if retries == 0 or > 0); empty returns (None, None)
     connection._is_ready.set()
     connection._reconnect_retries = 0
     with patch.object(samsung_module._LOGGER, "debug") as mock_dbg3:
         assert await asyncio.wait_for(
-            connection.async_execute(None, None, None, None), timeout=0.05
+            connection.async_execute(None, None, None, None),
+            timeout=_TEST_SYNC_TIMEOUT,
         ) == (None, None)
     assert not any("Waiting up to" in str(c.args[0]) for c in mock_dbg3.call_args_list)
 
     connection._reconnect_retries = 3
     assert await asyncio.wait_for(
-        connection.async_execute(None, None, None, None), timeout=0.05
+        connection.async_execute(None, None, None, None), timeout=_TEST_SYNC_TIMEOUT
     ) == (None, None)
 
     # 4. Command execution & poll execution return JSON state
@@ -2477,7 +2523,8 @@ async def test_async_execute_complete(
     connection._device_status = {"AC_FUN_POWER": "On"}
 
     state_json, headers = await asyncio.wait_for(
-        connection.async_execute(None, None, "  <Control/>  ", None), timeout=0.05
+        connection.async_execute(None, None, "  <Control/>  ", None),
+        timeout=_TEST_SYNC_TIMEOUT,
     )
     assert state_json == '{"AC_FUN_POWER":"On"}'
     assert headers == {}
@@ -2486,7 +2533,8 @@ async def test_async_execute_complete(
     connection._cmd_queue.put.reset_mock()
     connection._cfg.duid = "MYDUID"
     await asyncio.wait_for(
-        connection.async_execute(None, None, None, None, _is_poll=True), timeout=0.05
+        connection.async_execute(None, None, None, None, _is_poll=True),
+        timeout=_TEST_SYNC_TIMEOUT,
     )
     assert (
         connection._cmd_queue.put.call_args.args[0][0]
@@ -2507,9 +2555,11 @@ async def test_async_execute_complete(
         pytest.raises(CannotConnect, match="Command timed out"),
     ):
         await asyncio.wait_for(
-            connection.async_execute(None, None, "<Test/>", None), timeout=0.05
+            connection.async_execute(None, None, "<Test/>", None),
+            timeout=_TEST_SYNC_TIMEOUT,
         )
-    await asyncio.sleep(0)
+    if connection._background_tasks:
+        await asyncio.gather(*list(connection._background_tasks))
     assert connection._pending_future is None
     mock_close.assert_awaited_once()
 
@@ -2526,9 +2576,11 @@ async def test_async_execute_complete(
         pytest.raises(CannotConnect, match="Command timed out"),
     ):
         await asyncio.wait_for(
-            connection.async_execute(None, None, "<Test/>", None), timeout=0.05
+            connection.async_execute(None, None, "<Test/>", None),
+            timeout=_TEST_SYNC_TIMEOUT,
         )
-    await asyncio.sleep(0)
+    if connection._background_tasks:
+        await asyncio.gather(*list(connection._background_tasks))
     assert connection._pending_future is other_fut
     connection._pending_future = None
 
@@ -2561,7 +2613,8 @@ async def test_async_execute_complete(
         pytest.raises(CannotConnect, match="disconnected mid-command"),
     ):
         await asyncio.wait_for(
-            connection.async_execute(None, None, "<Test/>", None), timeout=0.05
+            connection.async_execute(None, None, "<Test/>", None),
+            timeout=_TEST_SYNC_TIMEOUT,
         )
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert any(
@@ -2666,20 +2719,20 @@ async def test_cancel_propagation_and_cleanup(
 
     # 2. _close_connection propagates outer cancellation while awaiting cancelled _read_task
     #    and closes writer in finally
-    un_cancellable_read = asyncio.create_task(asyncio.sleep(60))
-    await asyncio.sleep(0)
+    read_started = asyncio.Event()
+    read_in_finally = asyncio.Event()
+    release_finally = asyncio.Event()
 
-    async def _unyielding_read() -> None:
+    async def _gated_cancelling_read() -> None:
         try:
-            await asyncio.sleep(60)
+            read_started.set()
+            await asyncio.Event().wait()
         finally:
-            await asyncio.sleep(0)
+            read_in_finally.set()
+            await release_finally.wait()
 
-    read_task_outer = asyncio.create_task(_unyielding_read())
-    await asyncio.sleep(0)
-    un_cancellable_read.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await un_cancellable_read
+    read_task_outer = asyncio.create_task(_gated_cancelling_read())
+    await read_started.wait()
 
     writer_finally = _make_safe_writer()
     writer_finally.close.side_effect = OSError("close failed")
@@ -2688,8 +2741,9 @@ async def test_cancel_propagation_and_cleanup(
     connection._reader = MagicMock()
 
     outer_close_task = asyncio.create_task(connection._close_connection())
-    await asyncio.sleep(0)
+    await read_in_finally.wait()
     outer_close_task.cancel()
+    release_finally.set()
     with pytest.raises(asyncio.CancelledError):
         await outer_close_task
     writer_finally.close.assert_called_once()
@@ -2738,19 +2792,18 @@ async def test_cancel_propagation_and_cleanup(
     writer_block.wait_closed = AsyncMock(side_effect=_block_wait_closed)
     connection._manager_task = asyncio.create_task(_mgr_blocked_in_close())
     await close_entered.wait()
-    await asyncio.wait_for(connection.stop_listening(), timeout=0.05)
+    await asyncio.wait_for(connection.stop_listening(), timeout=_TEST_SYNC_TIMEOUT)
     assert connection._manager_task is None
     assert connection._writer is None
 
     # 4b. stop_listening propagates outer cancellation when manager_task.cancelled() is already True
-    outer_mgr_task = asyncio.create_task(asyncio.sleep(60))
-    await asyncio.sleep(0)
+    outer_mgr_task = await _start_blocking_task()
     connection._manager_task = outer_mgr_task
     with patch.object(connection, "_close_connection", new_callable=AsyncMock):
         stop_task = asyncio.create_task(connection.stop_listening())
         outer_mgr_task.add_done_callback(lambda _: stop_task.cancel())
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(stop_task, timeout=0.05)
+            await asyncio.wait_for(stop_task, timeout=_TEST_SYNC_TIMEOUT)
     assert outer_mgr_task.cancelled()
 
     # 5. async_execute & _post_connect_status_request clean up future on CancelledError
@@ -2762,8 +2815,9 @@ async def test_cancel_propagation_and_cleanup(
     exec_task = asyncio.create_task(
         connection.async_execute(None, None, "<Control/>", None)
     )
-    await asyncio.sleep(0)
-    _, exec_fut = await connection._cmd_queue.get()
+    _, exec_fut = await asyncio.wait_for(
+        connection._cmd_queue.get(), timeout=_TEST_SYNC_TIMEOUT
+    )
     connection._pending_future = exec_fut
     exec_task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -2790,8 +2844,9 @@ async def test_cancel_propagation_and_cleanup(
         new_callable=AsyncMock,
     ):
         post_task = asyncio.create_task(connection._post_connect_status_request())
-        await asyncio.sleep(0)
-        _, post_fut = await connection._cmd_queue.get()
+        _, post_fut = await asyncio.wait_for(
+            connection._cmd_queue.get(), timeout=_TEST_SYNC_TIMEOUT
+        )
         connection._pending_future = post_fut
         post_task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -2818,6 +2873,7 @@ async def test_cancel_propagation_and_cleanup(
 
 async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Verify cold start logs DEBUG instead of INFO and tracks _disconnected_since."""
     real_logger = logging.getLogger("test.samsung_2878.cold_start")
@@ -2830,12 +2886,9 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         real_logger,
     )
 
-    mono_now = 100.0
+    freezer.move_to("2026-01-01 00:00:00+00:00")
+    t0 = time.monotonic()
     with (
-        patch(
-            "custom_components.climate_ip.samsung_2878.time.monotonic",
-            side_effect=lambda: mono_now,
-        ),
         patch.object(
             conn,
             "_check_network_reachability",
@@ -2856,7 +2909,7 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         assert conn._disconnected_since is None
         assert await conn.handle_reconnection() is True
         assert conn._is_available is False
-        assert conn._disconnected_since == 100.0
+        assert conn._disconnected_since == t0
         assert any(
             r.levelno == logging.DEBUG
             and "Establishing initial connection..." in r.message
@@ -2864,9 +2917,9 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         )
         assert not any("Connection lost" in r.message for r in caplog.records)
 
-        mono_now = 115.0
+        freezer.tick(timedelta(seconds=15))
         assert await conn.handle_reconnection() is True
-        assert conn._disconnected_since == 100.0
+        assert conn._disconnected_since == t0
 
         # 2. Initial _on_connection_ready: resets _disconnected_since and logs INFO "Connection ready"
         caplog.clear()
@@ -2881,11 +2934,12 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
         assert not any("Connection re-established" in r.message for r in caplog.records)
 
         # 3. Real disconnect after established session -> sets _disconnected_since and logs INFO
-        mono_now = 200.0
+        freezer.tick(timedelta(seconds=85))
+        t_lost = time.monotonic()
         caplog.clear()
         assert await conn.handle_reconnection() is True
         assert conn._is_available is False
-        assert conn._disconnected_since == 200.0
+        assert conn._disconnected_since == t_lost
         assert any(
             r.levelno == logging.INFO
             and "Connection lost. Attempting to reconnect..." in r.message
@@ -2894,10 +2948,11 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
 
         # Preserves existing _disconnected_since when already set on an available transition
         conn._is_available = True
-        conn._disconnected_since = 180.0
-        mono_now = 220.0
+        preserved_since = t_lost - 20.0
+        conn._disconnected_since = preserved_since
+        freezer.tick(timedelta(seconds=20))
         assert await conn.handle_reconnection() is True
-        assert conn._disconnected_since == 180.0
+        assert conn._disconnected_since == preserved_since
         conn._is_available = False
 
         # 4. Subsequent retry while already down -> DEBUG "Connection is down", no INFO
@@ -2923,6 +2978,7 @@ async def test_handle_reconnection_cold_start_vs_connection_lost_logging(
 
 async def test_handle_reconnection_flap_suppression_and_recovery(
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Verify rapid flapping throttles repetitive INFO logs after burst limit and recovers."""
     logger_name = "test.samsung_2878.flap"
@@ -2937,12 +2993,8 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
     conn._initial_connection_done = True
     conn._is_available = True
 
-    mono_now = 1000.0
+    freezer.move_to("2026-01-01 00:00:00+00:00")
     with (
-        patch(
-            "custom_components.climate_ip.samsung_2878.time.monotonic",
-            side_effect=lambda: mono_now,
-        ),
         patch.object(
             conn,
             "_check_network_reachability",
@@ -2961,7 +3013,8 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
     ):
         # First FLAP_LOG_BURST_LIMIT (3) disconnects within window emit INFO
         for cycle in range(FLAP_LOG_BURST_LIMIT):
-            mono_now = 1000.0 + cycle * 30.0
+            if cycle > 0:
+                freezer.tick(timedelta(seconds=30))
             caplog.clear()
             assert await conn.handle_reconnection() is True
             assert any(
@@ -2975,7 +3028,7 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
             )
 
         # 4th disconnect within 300s triggers ONE WARNING and suppresses INFO
-        mono_now = 1090.0
+        freezer.tick(timedelta(seconds=30))
         caplog.clear()
         assert await conn.handle_reconnection() is True
         assert conn._flap_suppression_active is True
@@ -2995,7 +3048,7 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
         assert not [r for r in caplog.records if r.levelno == logging.INFO]
 
         # 5th disconnect while suppressed increments counter and stays DEBUG only
-        mono_now = 1120.0
+        freezer.tick(timedelta(seconds=30))
         caplog.clear()
         assert await conn.handle_reconnection() is True
         assert conn._suppressed_reconnect_cycles == 2
@@ -3004,7 +3057,7 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
         ]
 
         # After > FLAP_LOG_WINDOW_SEC stability, _on_connection_ready restores INFO logging
-        mono_now = 1120.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        freezer.tick(timedelta(seconds=FLAP_LOG_WINDOW_SEC + 1.0))
         caplog.clear()
         conn._on_connection_ready()
         assert conn._flap_suppression_active is False
@@ -3015,34 +3068,38 @@ async def test_handle_reconnection_flap_suppression_and_recovery(
         )
 
         # Exact window boundary (== FLAP_LOG_WINDOW_SEC) must NOT evict oldest timestamp (> vs >=)
+        base = time.monotonic()
         conn._disconnect_log_times.clear()
-        conn._disconnect_log_times.extend([2000.0, 2050.0, 2100.0])
+        conn._disconnect_log_times.extend([base, base + 50.0, base + 100.0])
         conn._flap_suppression_active = False
         conn._suppressed_reconnect_cycles = 0
         conn._is_available = True
-        mono_now = 2000.0 + FLAP_LOG_WINDOW_SEC
+        freezer.tick(timedelta(seconds=FLAP_LOG_WINDOW_SEC))
+        boundary_now = time.monotonic()
         assert await conn.handle_reconnection() is True
-        assert 2000.0 in conn._disconnect_log_times
+        assert base in conn._disconnect_log_times
         assert len(conn._disconnect_log_times) == FLAP_LOG_BURST_LIMIT + 1
         assert conn._flap_suppression_active is True
 
         # Strictly older than FLAP_LOG_WINDOW_SEC (> window) evicts expired timestamps via popleft()
         conn._is_available = True
         conn._flap_suppression_active = False
-        mono_now = 2050.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        freezer.tick(timedelta(seconds=51.0))
+        after_evict_now = time.monotonic()
         assert await conn.handle_reconnection() is True
-        assert 2000.0 not in conn._disconnect_log_times
-        assert 2050.0 not in conn._disconnect_log_times
+        assert base not in conn._disconnect_log_times
+        assert base + 50.0 not in conn._disconnect_log_times
         assert list(conn._disconnect_log_times) == [
-            2100.0,
-            2000.0 + FLAP_LOG_WINDOW_SEC,
-            mono_now,
+            base + 100.0,
+            boundary_now,
+            after_evict_now,
         ]
         assert conn._flap_suppression_active is False
 
 
 async def test_flapping_repair_issue_creation_and_message_autoclear(
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Verify frequent disconnects create a repair issue once and auto-clear on steady polling."""
     hass = MagicMock()
@@ -3066,12 +3123,8 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
     conn._initial_connection_done = True
     conn._is_available = True
 
-    mono_now = 2000.0
+    freezer.move_to("2026-01-01 00:00:00+00:00")
     with (
-        patch(
-            "custom_components.climate_ip.samsung_2878.time.monotonic",
-            side_effect=lambda: mono_now,
-        ),
         patch.object(
             conn,
             "_check_network_reachability",
@@ -3093,13 +3146,14 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         patch.object(conn, "_parse_and_update_state", return_value=(False, True, {})),
     ):
         for cycle in range(FLAP_LOG_BURST_LIMIT):
-            mono_now = 2000.0 + cycle * 30.0
+            if cycle > 0:
+                freezer.tick(timedelta(seconds=30))
             assert await conn.handle_reconnection() is True
             conn._on_connection_ready()
         mock_create.assert_not_called()
 
         # 4th disconnect within 300s creates repair issue once
-        mono_now = 2090.0
+        freezer.tick(timedelta(seconds=30))
         caplog.clear()
         with caplog.at_level(logging.INFO):
             assert await conn.handle_reconnection() is True
@@ -3126,7 +3180,7 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         )
 
         # 5th disconnect does not recreate the issue; still active before window elapses
-        mono_now = 2120.0
+        freezer.tick(timedelta(seconds=30))
         conn._is_available = True
         assert await conn.handle_reconnection() is True
         assert mock_create.call_count == 1
@@ -3134,14 +3188,14 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         mock_delete.assert_not_called()
 
         # Exact stability window boundary (<=) must NOT clear suppression or repair issue yet
-        mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC
+        freezer.tick(timedelta(seconds=FLAP_LOG_WINDOW_SEC))
         await conn._handle_message("<Update/>")
         mock_delete.assert_not_called()
         assert conn._flapping_repair_created is True
         assert conn._flap_suppression_active is True
 
         # Once quiet > FLAP_LOG_WINDOW_SEC, steady _handle_message traffic auto-clears it
-        mono_now = 2120.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        freezer.tick(timedelta(seconds=1.0))
         await conn._handle_message("<Update/>")
         mock_delete.assert_called_once_with(
             hass, DOMAIN, "samsung_2878_flapping_BC8CCD5B54F6"
@@ -3150,10 +3204,10 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
         assert conn._flap_suppression_active is False
 
         # Mixed truthiness: only _flap_suppression_active=True (no repair issue) still resets
-        conn._disconnect_log_times.append(2000.0)
+        conn._disconnect_log_times.append(time.monotonic())
         conn._flap_suppression_active = True
         conn._flapping_repair_created = False
-        mono_now = 2000.0 + FLAP_LOG_WINDOW_SEC + 1.0
+        freezer.tick(timedelta(seconds=FLAP_LOG_WINDOW_SEC + 1.0))
         await conn._handle_message("<Update/>")
         assert conn._flap_suppression_active is False
         assert len(conn._disconnect_log_times) == 0
@@ -3161,6 +3215,7 @@ async def test_flapping_repair_issue_creation_and_message_autoclear(
 
 async def test_flapping_repair_issue_ready_clear_stop_and_guards(
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Verify _on_connection_ready / stop_listening clear, name resolution, and error guards."""
     hass = MagicMock()
@@ -3235,18 +3290,14 @@ async def test_flapping_repair_issue_ready_clear_stop_and_guards(
     assert any("Failed to clear repair issue" in r.message for r in caplog.records)
 
     # 4. _on_connection_ready clears repair issue once stability window expires
-    conn._disconnect_log_times.append(100.0)
+    freezer.move_to("2026-01-01 00:00:00+00:00")
+    conn._disconnect_log_times.append(time.monotonic())
     conn._flap_suppression_active = True
     conn._flapping_repair_created = True
-    with (
-        patch(
-            "custom_components.climate_ip.samsung_2878.time.monotonic",
-            return_value=100.0 + FLAP_LOG_WINDOW_SEC + 5.0,
-        ),
-        patch(
-            "custom_components.climate_ip.samsung_2878.async_delete_issue"
-        ) as mock_delete,
-    ):
+    freezer.tick(timedelta(seconds=FLAP_LOG_WINDOW_SEC + 5.0))
+    with patch(
+        "custom_components.climate_ip.samsung_2878.async_delete_issue"
+    ) as mock_delete:
         conn._on_connection_ready()
     mock_delete.assert_called_once_with(hass, DOMAIN, "samsung_2878_flapping_uid_dot_1")
     assert conn._flapping_repair_created is False

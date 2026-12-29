@@ -1,9 +1,12 @@
 """Canonical orthogonal test suite for YamlStatePoller."""
 
 import asyncio
+from datetime import timedelta
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
 from custom_components.climate_ip.const import (
@@ -518,11 +521,14 @@ def test_find_device_node_matrix() -> None:
         assert p_err == pure_payload
 
 
-def test_apply_anti_flicker_locks_comprehensive() -> None:
+def test_apply_anti_flicker_locks_comprehensive(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Test anti-flicker lock enforcement, temporal shield boundary, and evictions."""
     ctrl = DummyController()
     poller = YamlStatePoller(ctrl)
-    now = 100.0
+    freezer.move_to("2026-01-01 00:00:00+00:00")
+    now = time.monotonic()
 
     # 1. Global eviction via should_evict_all_locks
     op_evict = MagicMock(id="power")
@@ -537,10 +543,9 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
     op_evict_err = MagicMock(id="power_err")
     op_evict_err.should_evict_all_locks.side_effect = Exception("Eviction crash")
     poller._pending_updates = {"mode": ("cool", now)}
-    with patch("time.monotonic", return_value=now):
-        poller._apply_anti_flicker_locks(
-            [op_evict_err], {}, {}, is_prediction=False, changed_keys={"power"}
-        )
+    poller._apply_anti_flicker_locks(
+        [op_evict_err], {}, {}, is_prediction=False, changed_keys={"power"}
+    )
     assert "mode" in poller._pending_updates
 
     # 2. Expired lock TTL and non-calc simple op when pure_device_to_process is truthy
@@ -555,10 +560,9 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
         "simple_op": ("fresh", now - 1.0),
     }
     dev_state: dict[str, Any] = {}
-    with patch("time.monotonic", return_value=now):
-        poller._apply_anti_flicker_locks(
-            [simple_op], dev_state, {"pure": 1}, is_prediction=False, changed_keys=None
-        )
+    poller._apply_anti_flicker_locks(
+        [simple_op], dev_state, {"pure": 1}, is_prediction=False, changed_keys=None
+    )
     assert "expired" not in poller._pending_updates
     assert "simple_op" in poller._pending_updates
     assert dev_state == {"simple_node": "fresh"}
@@ -571,11 +575,11 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
     poller._get_state_node_from_prop = MagicMock(return_value="target_temp_node")
     poller._get_hass_attr_for_op_id = MagicMock(return_value="target_temperature")
     dev_mapped = {"target_temp_node": 20}
-    poller._pending_updates = {"target_temperature": (22, 100.0)}
-    with patch("time.monotonic", return_value=101.0):
-        poller._apply_anti_flicker_locks(
-            [op_mapped], dev_mapped, {"target_temp_node": 20}, False, None
-        )
+    poller._pending_updates = {"target_temperature": (22, now)}
+    freezer.tick(timedelta(seconds=1.0))
+    poller._apply_anti_flicker_locks(
+        [op_mapped], dev_mapped, {"target_temp_node": 20}, False, None
+    )
     assert dev_mapped["target_temp_node"] == 22
 
     # 4. Lock calculation exception handled gracefully
@@ -587,14 +591,13 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
     poller._get_state_node_from_prop = MagicMock(return_value="calc_node")
     poller._get_hass_attr_for_op_id = MagicMock(return_value="calc_err")
     dev_state_calc: dict[str, Any] = {}
-    with patch("time.monotonic", return_value=now):
-        poller._apply_anti_flicker_locks(
-            [op_calc_err],
-            dev_state_calc,
-            {"pure": 1},
-            is_prediction=False,
-            changed_keys=None,
-        )
+    poller._apply_anti_flicker_locks(
+        [op_calc_err],
+        dev_state_calc,
+        {"pure": 1},
+        is_prediction=False,
+        changed_keys=None,
+    )
     assert "calc_err" in poller._pending_updates
 
     # 5. Temporal Shield exact boundary (LOCK_SHIELD_SEC = 3.0)
@@ -604,60 +607,60 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
     poller._get_state_node_from_prop = MagicMock(return_value="mode_node")
     poller._get_hass_attr_for_op_id = MagicMock(return_value="mode")
 
-    with patch("time.monotonic", return_value=102.999):
-        poller._pending_updates = {"mode": ("cool", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [op_shield],
-            {"mode_node": "cool"},
-            {"mode_node": "cool"},
-            False,
-            None,
-        )
-        assert "mode" in poller._pending_updates
+    shield_base = time.monotonic()
+    freezer.tick(timedelta(seconds=2.999))
+    poller._pending_updates = {"mode": ("cool", shield_base)}
+    poller._apply_anti_flicker_locks(
+        [op_shield],
+        {"mode_node": "cool"},
+        {"mode_node": "cool"},
+        False,
+        None,
+    )
+    assert "mode" in poller._pending_updates
 
-    with patch("time.monotonic", return_value=103.000):
-        poller._pending_updates = {"mode": ("cool", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [op_shield],
-            {"mode_node": "cool"},
-            {"mode_node": "cool"},
-            False,
-            None,
-        )
-        assert "mode" not in poller._pending_updates
+    freezer.tick(timedelta(seconds=0.001))
+    poller._pending_updates = {"mode": ("cool", shield_base)}
+    poller._apply_anti_flicker_locks(
+        [op_shield],
+        {"mode_node": "cool"},
+        {"mode_node": "cool"},
+        False,
+        None,
+    )
+    assert "mode" not in poller._pending_updates
 
     # Empty pure_device_to_process skips calculate_value_from_state (kills and->or mutant)
     op_shield.calculate_value_from_state.reset_mock()
-    with patch("time.monotonic", return_value=105.0):
-        poller._pending_updates = {"mode": ("cool", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [op_shield], {"mode_node": "heat"}, {}, False, None
-        )
+    freezer.tick(timedelta(seconds=2.0))
+    poller._pending_updates = {"mode": ("cool", shield_base)}
+    poller._apply_anti_flicker_locks(
+        [op_shield], {"mode_node": "heat"}, {}, False, None
+    )
     op_shield.calculate_value_from_state.assert_not_called()
     assert "mode" in poller._pending_updates
 
     # 6. changed_keys filter & push override when pure_val != pend_val
-    with patch("time.monotonic", return_value=105.0):
-        poller._pending_updates = {"mode": ("cool", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [op_shield],
-            {"mode_node": "cool"},
-            {"mode_node": "cool"},
-            False,
-            changed_keys={"wind_node"},
-        )
-        assert "mode" in poller._pending_updates
+    poller._pending_updates = {"mode": ("cool", shield_base)}
+    poller._apply_anti_flicker_locks(
+        [op_shield],
+        {"mode_node": "cool"},
+        {"mode_node": "cool"},
+        False,
+        changed_keys={"wind_node"},
+    )
+    assert "mode" in poller._pending_updates
 
-    with patch("time.monotonic", return_value=106.0):
-        poller._pending_updates = {"mode": ("heat", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [op_shield],
-            {"mode_node": "cool"},
-            {"mode_node": "cool"},
-            False,
-            changed_keys={"mode_node"},
-        )
-        assert "mode" not in poller._pending_updates
+    freezer.tick(timedelta(seconds=1.0))
+    poller._pending_updates = {"mode": ("heat", shield_base)}
+    poller._apply_anti_flicker_locks(
+        [op_shield],
+        {"mode_node": "cool"},
+        {"mode_node": "cool"},
+        False,
+        changed_keys={"mode_node"},
+    )
+    assert "mode" not in poller._pending_updates
 
     # 7. Strict eviction logic (Solo Killer 7)
     op1 = MagicMock(id="op1")
@@ -669,23 +672,28 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
 
     poller._get_state_node_from_prop = lambda op: "Key1" if op.id == "op1" else "Key2"
     poller._get_hass_attr_for_op_id = lambda op_id: op_id
-    poller._pending_updates = {"op1": ("v1", 100.0), "op2": ("v2", 100.0)}
-    with patch("time.monotonic", return_value=125.0):
-        poller._apply_anti_flicker_locks(
-            [op1, op2],
-            {},
-            {"Key2": "v2"},
-            is_prediction=False,
-            changed_keys={"Key2"},
-        )
+    poller._pending_updates = {"op1": ("v1", shield_base), "op2": ("v2", shield_base)}
+    freezer.tick(timedelta(seconds=19.0))
+    poller._apply_anti_flicker_locks(
+        [op1, op2],
+        {},
+        {"Key2": "v2"},
+        is_prediction=False,
+        changed_keys={"Key2"},
+    )
     assert "op1" in poller._pending_updates
     assert "op2" not in poller._pending_updates
 
 
-def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -> None:
+def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Verify props_by_id keeps first-wins operation when a sensor shares the same id."""
     ctrl = DummyController()
     poller = YamlStatePoller(ctrl)
+    freezer.move_to("2026-01-01 00:00:00+00:00")
+    lock_ts = time.monotonic()
+    freezer.tick(timedelta(seconds=1.0))
 
     switch_op = MagicMock(id="auto_clean")
     del switch_op.should_evict_all_locks
@@ -701,15 +709,14 @@ def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -
     poller._get_hass_attr_for_op_id = MagicMock(return_value="auto_clean")
 
     dev_state: dict[str, Any] = {"AC_ADD_AUTOCLEAN": "Off"}
-    with patch("time.monotonic", return_value=101.0):
-        poller._pending_updates = {"auto_clean": ("on", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [switch_op, homonymous_sensor],
-            dev_state,
-            {"AC_ADD_AUTOCLEAN": "Off"},
-            is_prediction=False,
-            changed_keys=None,
-        )
+    poller._pending_updates = {"auto_clean": ("on", lock_ts)}
+    poller._apply_anti_flicker_locks(
+        [switch_op, homonymous_sensor],
+        dev_state,
+        {"AC_ADD_AUTOCLEAN": "Off"},
+        is_prediction=False,
+        changed_keys=None,
+    )
 
     assert switch_op.value == "on"
     assert dev_state == {"AC_ADD_AUTOCLEAN": "On"}
@@ -732,15 +739,14 @@ def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -
     alias_poller._get_state_node_from_prop = MagicMock(return_value="AC_FUN_OPMODE")
 
     dev_state_alias: dict[str, Any] = {"AC_FUN_OPMODE": "Heat"}
-    with patch("time.monotonic", return_value=101.0):
-        alias_poller._pending_updates = {"hvac_mode": ("cool", 100.0)}
-        alias_poller._apply_anti_flicker_locks(
-            [hvac_op, homonymous_hvac_sensor],
-            dev_state_alias,
-            {"AC_FUN_OPMODE": "Heat"},
-            is_prediction=False,
-            changed_keys=None,
-        )
+    alias_poller._pending_updates = {"hvac_mode": ("cool", lock_ts)}
+    alias_poller._apply_anti_flicker_locks(
+        [hvac_op, homonymous_hvac_sensor],
+        dev_state_alias,
+        {"AC_FUN_OPMODE": "Heat"},
+        is_prediction=False,
+        changed_keys=None,
+    )
 
     assert hvac_op.value == "cool"
     assert dev_state_alias == {"AC_FUN_OPMODE": "Cool"}

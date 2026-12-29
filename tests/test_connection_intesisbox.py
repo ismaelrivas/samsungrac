@@ -2,11 +2,14 @@
 """Orthogonal unit tests for ConnectionIntesisBox in connection_intesisbox.py."""
 
 import asyncio
+from datetime import timedelta
 import json
 import logging
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
 from custom_components.climate_ip.connection_intesisbox import ConnectionIntesisBox
@@ -18,6 +21,28 @@ from custom_components.climate_ip.exceptions import CannotConnect
 from homeassistant.const import CONF_HOST, CONF_IP_ADDRESS, CONF_PORT
 
 _LOGGER = logging.getLogger(__name__)
+_TEST_SYNC_TIMEOUT = 5.0
+
+
+async def _start_blocking_task(
+    *, raise_on_cancel: Exception | None = None
+) -> asyncio.Task[None]:
+    """Start a background task guaranteed to be suspended on an Event wait."""
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def _run() -> None:
+        started.set()
+        try:
+            await blocker.wait()
+        except asyncio.CancelledError:
+            if raise_on_cancel is not None:
+                raise raise_on_cancel from None
+            raise
+
+    task = asyncio.create_task(_run())
+    await started.wait()
+    return task
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +421,7 @@ async def test_intesisbox_async_connect_lifecycle_and_errors(
     async def mock_readline() -> bytes:
         if lines:
             return lines.pop(0)
-        await asyncio.sleep(9999)
+        await asyncio.Event().wait()
         return b""
 
     mock_reader = AsyncMock()
@@ -462,7 +487,7 @@ async def test_intesisbox_async_connect_lifecycle_and_errors(
     conn_timeout._handshake_timeout = 0.005
 
     async def hanging_read() -> bytes:
-        await asyncio.sleep(999)
+        await asyncio.Event().wait()
         return b""
 
     mock_reader_hang = AsyncMock()
@@ -530,24 +555,15 @@ async def test_intesisbox_send_raw_stop_listening_and_close() -> None:
     await conn.stop_listening()
     assert conn._closing is True
 
-    async def dummy_reader_cancel() -> None:
-        await asyncio.sleep(100)
-
-    task_cancel = asyncio.create_task(dummy_reader_cancel())
-    await asyncio.sleep(0)
+    task_cancel = await _start_blocking_task()
     conn._reader_task = task_cancel
     await conn.stop_listening()
     assert task_cancel.cancelled() is True
     assert conn._reader_task is None
 
-    async def dummy_reader_exc() -> None:
-        try:
-            await asyncio.sleep(100)
-        except asyncio.CancelledError:
-            raise RuntimeError("Cleanup failure on cancel") from None
-
-    task_exc = asyncio.create_task(dummy_reader_exc())
-    await asyncio.sleep(0)
+    task_exc = await _start_blocking_task(
+        raise_on_cancel=RuntimeError("Cleanup failure on cancel")
+    )
     conn._reader_task = task_exc
     await conn.stop_listening()
     assert task_exc.done() is True
@@ -713,10 +729,17 @@ async def test_intesisbox_process_incoming_line_protocol_and_callbacks(
     conn._process_incoming_line("1:DATA,VAL1,VAL2")
     assert conn._device_status["DATA"] == "VAL1,VAL2"
 
+    callbacks_done = asyncio.Event()
+
+    async def _count_cb(_data: dict[str, Any]) -> None:
+        if mock_cb.await_count >= 6:
+            callbacks_done.set()
+
+    mock_cb.side_effect = _count_cb
     conn._process_incoming_line("RAW_NODE,RAW_VAL")
     assert conn._device_status["RAW_NODE"] == "RAW_VAL"
 
-    await asyncio.sleep(0)
+    await asyncio.wait_for(callbacks_done.wait(), timeout=_TEST_SYNC_TIMEOUT)
     assert mock_cb.await_count >= 6
 
     # 5. Custom __await__ awaitable scheduled via hass.async_create_task for both LIMITS and state
@@ -740,17 +763,16 @@ async def test_intesisbox_process_incoming_line_protocol_and_callbacks(
     mock_hass.async_create_task.assert_called_with(custom_limits_awaitable)
 
     # 6. Truthy _hass lacking async_create_task falls back to asyncio.create_task
-    coro_executed = False
+    coro_executed = asyncio.Event()
 
     async def real_coro() -> None:
-        nonlocal coro_executed
-        coro_executed = True
+        coro_executed.set()
 
     conn._hass = object()  # type: ignore[assignment]
     conn.set_update_callback(lambda data: real_coro())
     conn._process_incoming_line("1:ONOFF,ON")
-    await asyncio.sleep(0)
-    assert coro_executed is True
+    await asyncio.wait_for(coro_executed.wait(), timeout=_TEST_SYNC_TIMEOUT)
+    assert coro_executed.is_set()
 
     # 7. Callback exception is caught and logged
     def broken_callback(data: dict[str, Any]) -> None:
@@ -884,6 +906,7 @@ async def test_intesisbox_async_execute() -> None:
 @pytest.mark.asyncio
 async def test_intesisbox_loop_breaker_oscillation_evaluation(
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Test _check_loop_breakers and _evaluate_oscillation_rule boundaries and selection logic."""
     conn = ConnectionIntesisBox(
@@ -939,6 +962,7 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
     assert spy_loop_break.called
 
     # 3. Window boundary precision: custom 2.0s, custom 4.0s, default 3.0s, and exact <= boundary
+    freezer.move_to("2026-01-01 00:00:10+00:00")
     spy_loop_break.reset_mock()
     conn._node_history.clear()
     rule_win_2 = {
@@ -947,9 +971,10 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
         "window_seconds": 2.0,
         "prune_values": [],
     }
-    with patch("time.monotonic", side_effect=[10.0, 10.8, 11.6, 12.4]):
-        for val in ["1", "2", "1", "2"]:
-            conn._evaluate_oscillation_rule("FANSP", val, rule_win_2)
+    for i, val in enumerate(["1", "2", "1", "2"]):
+        if i > 0:
+            freezer.tick(timedelta(seconds=0.8))
+        conn._evaluate_oscillation_rule("FANSP", val, rule_win_2)
     assert not spy_loop_break.called
 
     spy_loop_break.reset_mock()
@@ -960,24 +985,26 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
         "window_seconds": 4.0,
         "prune_values": [],
     }
-    with patch("time.monotonic", side_effect=[10.0, 10.9, 11.8, 13.5]):
-        for val in ["1", "2", "1", "2"]:
-            conn._evaluate_oscillation_rule("FANSP", val, rule_win_4)
+    for step, val in zip((0.0, 0.9, 0.9, 1.7), ("1", "2", "1", "2"), strict=True):
+        if step:
+            freezer.tick(timedelta(seconds=step))
+        conn._evaluate_oscillation_rule("FANSP", val, rule_win_4)
     assert spy_loop_break.called
 
     spy_loop_break.reset_mock()
     conn._node_history.clear()
     rule_default_win = {"fallback_value": "AUTO", "threshold": 3, "prune_values": []}
-    with patch("time.monotonic", side_effect=[10.0, 10.9, 11.8, 13.5]):
-        for val in ["1", "2", "1", "2"]:
-            conn._evaluate_oscillation_rule("FANSP", val, rule_default_win)
+    for step, val in zip((0.0, 0.9, 0.9, 1.7), ("1", "2", "1", "2"), strict=True):
+        if step:
+            freezer.tick(timedelta(seconds=step))
+        conn._evaluate_oscillation_rule("FANSP", val, rule_default_win)
     assert not spy_loop_break.called
 
     conn._node_history.clear()
-    with patch("time.monotonic", return_value=100.0):
-        conn._node_history["FANSP"] = [(97.0, "BOUNDARY_VAL")]
-        conn._evaluate_oscillation_rule("FANSP", "NEW_VAL", rule_default_win)
-        assert any(v == "BOUNDARY_VAL" for _, v in conn._node_history["FANSP"])
+    now_mono = time.monotonic()
+    conn._node_history["FANSP"] = [(now_mono - 3.0, "BOUNDARY_VAL")]
+    conn._evaluate_oscillation_rule("FANSP", "NEW_VAL", rule_default_win)
+    assert any(v == "BOUNDARY_VAL" for _, v in conn._node_history["FANSP"])
 
     # 4. bad_val / other_val selection across prune_matches, fallback_val, else, and range boundary
     spy_loop_break.reset_mock()
@@ -1027,7 +1054,12 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
         config={CONF_IP_ADDRESS: "127.0.0.1", CONF_PORT: 3310},
         logger=_LOGGER,
     )
-    conn_log._send_raw = AsyncMock()  # type: ignore[method-assign]
+    send_done = asyncio.Event()
+
+    async def _signal_send(_payload: str) -> None:
+        send_done.set()
+
+    conn_log._send_raw = AsyncMock(side_effect=_signal_send)  # type: ignore[method-assign]
     conn_log._loop_breakers = [
         {
             "node": "FANSP",
@@ -1041,14 +1073,15 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
     with caplog.at_level(logging.WARNING):
         for val in ["1", "AUTO", "1", "AUTO"]:
             conn_log._process_incoming_line(f"CHN,1:FANSP,{val}")
-        await asyncio.sleep(0)
+        await send_done.wait()
         assert "oscillation detected between '1' and 'AUTO'" in caplog.text
         assert conn_log._node_history["FANSP"] == []
 
+        send_done.clear()
         caplog.clear()
         for val in ["2", "3", "2", "3"]:
             conn_log._process_incoming_line(f"CHN,1:FANSP,{val}")
-        await asyncio.sleep(0)
+        await send_done.wait()
         assert "oscillation detected between '3' and '2'" in caplog.text
 
     # Non-HA hass (lacks async_create_task) falls back to asyncio.create_task
@@ -1070,8 +1103,15 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
         mock_task.assert_called_once()
 
     # Valid hass schedules and executes _async_execute_loop_break with all 4 args
+    scheduled_tasks: list[asyncio.Task[Any]] = []
+
+    def _schedule_task(coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        scheduled_tasks.append(task)
+        return task
+
     mock_hass = MagicMock()
-    mock_hass.async_create_task.side_effect = asyncio.create_task
+    mock_hass.async_create_task.side_effect = _schedule_task
     conn_hass = ConnectionIntesisBox(
         config={CONF_IP_ADDRESS: "127.0.0.1", CONF_PORT: 3310},
         logger=_LOGGER,
@@ -1095,7 +1135,7 @@ async def test_intesisbox_loop_breaker_oscillation_evaluation(
     }
     for val in ["1", "AUTO", "1", "AUTO"]:
         conn_hass._evaluate_oscillation_rule("FANSP", val, rule_hass)
-    await asyncio.sleep(0)
+    await asyncio.gather(*scheduled_tasks)
     mock_hass.async_create_task.assert_called_once()
     assert hass_sent == [
         "SET,1:FANSP,AUTO\r\n",
@@ -1192,14 +1232,16 @@ async def test_intesisbox_loop_breaker_execution(
 
     # 3. Coroutine callback with hass=None and hass=object()
     async_received: list[dict[str, Any]] = []
+    cb_done = asyncio.Event()
 
     async def async_cb(payload: dict[str, Any]) -> None:
         async_received.append(payload)
+        cb_done.set()
 
     conn._hass = None
     conn.set_update_callback(async_cb)
     await conn._async_execute_loop_break("FANSP", "2", "AUTO", rule)
-    await asyncio.sleep(0)
+    await asyncio.wait_for(cb_done.wait(), timeout=_TEST_SYNC_TIMEOUT)
     assert async_received[-1] == {"FANSP": "AUTO"}
 
     def _close_task(coro: Any) -> MagicMock:

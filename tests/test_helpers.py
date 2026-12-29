@@ -11,6 +11,7 @@ import sys
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 from icmplib import NameLookupError, SocketPermissionError
 import pytest
 import urllib3.connection as connection_mod
@@ -1031,3 +1032,13 @@ def test_icmplib_import_error_fallback() -> None:
     # Restore module cleanly
     importlib.reload(helpers)
     assert helpers._ICMPLIB_AVAILABLE is True
+
+
+@pytest.mark.asyncio
+async def test_async_get_network_diagnostics_frozen_timestamp(
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Verify network diagnostics uses frozen UTC timestamp deterministically."""
+    freezer.move_to("2026-06-15 10:30:00+00:00")
+    diag = await async_get_network_diagnostics("127.0.0.1")
+    assert diag["timestamp"] == "2026-06-15T10:30:00+00:00"

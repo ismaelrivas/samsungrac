@@ -1,0 +1,1059 @@
+# serializer version: 1
+# name: test_binary_sensor_platform_snapshot
+  dict({
+    'offline': list([
+      dict({
+        'available': True,
+        'device_class': <BinarySensorDeviceClass.CONNECTIVITY: 'connectivity'>,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:01',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:01',
+            ]),
+          ]),
+          'manufacturer': 'Samsung',
+          'name': 'Living Room AC',
+        }),
+        'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+        'has_entity_name': True,
+        'is_on': False,
+        'key': 'connectivity',
+        'translation_key': 'connectivity',
+        'unique_id': 'AA:BB:CC:DD:EE:01_connectivity',
+      }),
+    ]),
+    'online': list([
+      dict({
+        'available': True,
+        'device_class': <BinarySensorDeviceClass.CONNECTIVITY: 'connectivity'>,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:01',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:01',
+            ]),
+          ]),
+          'manufacturer': 'Samsung',
+          'name': 'Living Room AC',
+        }),
+        'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+        'has_entity_name': True,
+        'is_on': True,
+        'key': 'connectivity',
+        'translation_key': 'connectivity',
+        'unique_id': 'AA:BB:CC:DD:EE:01_connectivity',
+      }),
+    ]),
+  })
+# ---
+# name: test_climate_platform_snapshot
+  list([
+    dict({
+      'current_temperature': 24.0,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'extra_state_attributes': dict({
+        'auto_clean': 'on',
+        'beep': 'off',
+        'fan_modes': list([
+          'auto',
+          'low',
+          'medium',
+          'high',
+          'turbo',
+        ]),
+        'hvac_modes': list([
+          'cool',
+          'heat',
+          'dry',
+          'fan_only',
+          'heat_cool',
+          'off',
+        ]),
+        'last_sync': '2026-06-15 12:00:00',
+        'light': 'off',
+        'max_temp': 30.0,
+        'min_temp': 8.0,
+        'name': 'Living Room AC',
+        'power': 'on',
+        'preset_modes': list([
+          'none',
+          'sleep',
+          'Smart',
+        ]),
+        'purify': 'on',
+        'sleep_timer': 1.0,
+        'smart_on': 'on',
+        'sterilize': 'off',
+        'swing_modes': list([
+          'horizontal',
+          'vertical',
+          'off',
+          'both',
+        ]),
+        'used_power': 12.5,
+        'weather': 'off',
+      }),
+      'fan_mode': 'auto',
+      'fan_modes': list([
+        'auto',
+        'low',
+        'medium',
+        'high',
+        'turbo',
+      ]),
+      'has_entity_name': True,
+      'hvac_action': <HVACAction.COOLING: 'cooling'>,
+      'hvac_mode': <HVACMode.COOL: 'cool'>,
+      'hvac_modes': list([
+        <HVACMode.COOL: 'cool'>,
+        <HVACMode.HEAT: 'heat'>,
+        <HVACMode.DRY: 'dry'>,
+        <HVACMode.FAN_ONLY: 'fan_only'>,
+        <HVACMode.HEAT_COOL: 'heat_cool'>,
+        <HVACMode.OFF: 'off'>,
+      ]),
+      'max_temp': 30.0,
+      'min_temp': 8.0,
+      'name': None,
+      'precision': 1,
+      'preset_mode': 'none',
+      'preset_modes': list([
+        'none',
+        'sleep',
+        'Smart',
+      ]),
+      'supported_features': 441,
+      'swing_mode': 'vertical',
+      'swing_modes': list([
+        'horizontal',
+        'vertical',
+        'off',
+        'both',
+      ]),
+      'target_temperature': 22.0,
+      'target_temperature_step': 1,
+      'temperature_unit': <UnitOfTemperature.CELSIUS: '°C'>,
+      'translation_key': 'samsung_ac',
+      'unique_id': 'AA:BB:CC:DD:EE:01',
+    }),
+  ])
+# ---
+# name: test_intesisbox_all_platforms_snapshot
+  dict({
+    'binary_sensor': list([
+      dict({
+        'available': True,
+        'device_class': <BinarySensorDeviceClass.CONNECTIVITY: 'connectivity'>,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:02',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:02',
+            ]),
+          ]),
+          'manufacturer': 'Intesis',
+          'name': 'Bedroom IntesisBox',
+        }),
+        'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+        'has_entity_name': True,
+        'is_on': True,
+        'key': 'connectivity',
+        'translation_key': 'connectivity',
+        'unique_id': 'AA:BB:CC:DD:EE:02_connectivity',
+      }),
+    ]),
+    'climate': list([
+      dict({
+        'current_temperature': 24.0,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:02',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:02',
+            ]),
+          ]),
+          'manufacturer': 'Intesis',
+          'name': 'Bedroom IntesisBox',
+        }),
+        'extra_state_attributes': dict({
+          'fan_modes': list([
+            'auto',
+            'quiet',
+            'low',
+            'medium',
+            'high',
+          ]),
+          'hvac_modes': list([
+            'cool',
+            'heat',
+            'dry',
+            'fan_only',
+            'heat_cool',
+            'off',
+          ]),
+          'last_sync': '2026-06-15 12:00:00',
+          'max_temp': 30.0,
+          'min_temp': 16.0,
+          'name': 'Bedroom IntesisBox',
+          'power': 'on',
+          'swing_modes': list([
+            'off',
+            'vertical',
+            'horizontal',
+            'both',
+            '1',
+            '2',
+            '3',
+          ]),
+        }),
+        'fan_mode': 'low',
+        'fan_modes': list([
+          'auto',
+          'quiet',
+          'low',
+          'medium',
+          'high',
+        ]),
+        'has_entity_name': True,
+        'hvac_action': <HVACAction.COOLING: 'cooling'>,
+        'hvac_mode': <HVACMode.COOL: 'cool'>,
+        'hvac_modes': list([
+          <HVACMode.COOL: 'cool'>,
+          <HVACMode.HEAT: 'heat'>,
+          <HVACMode.DRY: 'dry'>,
+          <HVACMode.FAN_ONLY: 'fan_only'>,
+          <HVACMode.HEAT_COOL: 'heat_cool'>,
+          <HVACMode.OFF: 'off'>,
+        ]),
+        'max_temp': 30.0,
+        'min_temp': 16.0,
+        'name': None,
+        'precision': 1,
+        'preset_mode': None,
+        'preset_modes': list([
+        ]),
+        'supported_features': 425,
+        'swing_mode': 'vertical',
+        'swing_modes': list([
+          'off',
+          'vertical',
+          'horizontal',
+          'both',
+          '1',
+          '2',
+          '3',
+        ]),
+        'target_temperature': 22.5,
+        'target_temperature_step': 1,
+        'temperature_unit': <UnitOfTemperature.CELSIUS: '°C'>,
+        'translation_key': 'samsung_ac',
+        'unique_id': 'AA:BB:CC:DD:EE:02',
+      }),
+    ]),
+    'sensor': list([
+      dict({
+        'available': True,
+        'device_class': None,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:02',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:02',
+            ]),
+          ]),
+          'manufacturer': 'Intesis',
+          'name': 'Bedroom IntesisBox',
+        }),
+        'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+        'has_entity_name': True,
+        'icon': 'mdi:numeric',
+        'key': 'error_code',
+        'name': 'Error Code',
+        'native_unit_of_measurement': None,
+        'native_value': '0',
+        'options': None,
+        'state_class': None,
+        'translation_key': 'error_code',
+        'unique_id': 'AA:BB:CC:DD:EE:02_error_code',
+      }),
+      dict({
+        'available': True,
+        'device_class': None,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:02',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:02',
+            ]),
+          ]),
+          'manufacturer': 'Intesis',
+          'name': 'Bedroom IntesisBox',
+        }),
+        'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+        'has_entity_name': True,
+        'icon': 'mdi:alert-circle-outline',
+        'key': 'error_status',
+        'name': 'Error Status',
+        'native_unit_of_measurement': None,
+        'native_value': 'OK',
+        'options': None,
+        'state_class': None,
+        'translation_key': 'error_status',
+        'unique_id': 'AA:BB:CC:DD:EE:02_error_status',
+      }),
+      dict({
+        'available': True,
+        'device_class': None,
+        'device_info': dict({
+          'connections': list([
+            list([
+              'mac',
+              'aa:bb:cc:dd:ee:02',
+            ]),
+          ]),
+          'identifiers': list([
+            list([
+              'climate_ip',
+              'AA:BB:CC:DD:EE:02',
+            ]),
+          ]),
+          'manufacturer': 'Intesis',
+          'name': 'Bedroom IntesisBox',
+        }),
+        'entity_category': None,
+        'has_entity_name': True,
+        'icon': 'mdi:arrow-left-right',
+        'key': 'vane_horizontal',
+        'name': 'Horizontal Vane',
+        'native_unit_of_measurement': None,
+        'native_value': 'AUTO',
+        'options': None,
+        'state_class': None,
+        'translation_key': 'vane_horizontal',
+        'unique_id': 'AA:BB:CC:DD:EE:02_vane_horizontal',
+      }),
+    ]),
+    'switch': list([
+    ]),
+  })
+# ---
+# name: test_sensor_platform_snapshot
+  list([
+    dict({
+      'available': True,
+      'device_class': 'enum',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'auto_clean',
+      'name': 'Auto Clean',
+      'native_unit_of_measurement': None,
+      'native_value': 'on',
+      'options': list([
+        'on',
+        'off',
+      ]),
+      'state_class': None,
+      'translation_key': 'auto_clean',
+      'unique_id': 'AA:BB:CC:DD:EE:01_auto_clean',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'timestamp',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'device_clock',
+      'name': 'Device Clock',
+      'native_unit_of_measurement': None,
+      'native_value': '2026-06-15T12:00:00+00:00',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'device_clock',
+      'unique_id': 'AA:BB:CC:DD:EE:01_device_clock',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'error_code',
+      'name': 'Error Code',
+      'native_unit_of_measurement': None,
+      'native_value': 'OK',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'error_code',
+      'unique_id': 'AA:BB:CC:DD:EE:01_error_code',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'external_unit_version',
+      'name': 'External unit version',
+      'native_unit_of_measurement': None,
+      'native_value': '191205',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'external_unit_version',
+      'unique_id': 'AA:BB:CC:DD:EE:01_external_unit_version',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'filter_life',
+      'name': 'Filter Life',
+      'native_unit_of_measurement': '%',
+      'native_value': 98.0,
+      'options': None,
+      'state_class': <SensorStateClass.MEASUREMENT: 'measurement'>,
+      'translation_key': 'filter_life',
+      'unique_id': 'AA:BB:CC:DD:EE:01_filter_life',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'duration',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'filter_use_time',
+      'name': 'Filter Usage Time',
+      'native_unit_of_measurement': 'h',
+      'native_value': 12.0,
+      'options': None,
+      'state_class': <SensorStateClass.MEASUREMENT: 'measurement'>,
+      'translation_key': 'filter_use_time',
+      'unique_id': 'AA:BB:CC:DD:EE:01_filter_use_time',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'humidity',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'humidity',
+      'name': 'Humidity',
+      'native_unit_of_measurement': '%',
+      'native_value': 52.0,
+      'options': None,
+      'state_class': <SensorStateClass.MEASUREMENT: 'measurement'>,
+      'translation_key': 'humidity',
+      'unique_id': 'AA:BB:CC:DD:EE:01_humidity',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'internet_connection_status',
+      'name': 'Internet connection status',
+      'native_unit_of_measurement': None,
+      'native_value': '0',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'internet_connection_status',
+      'unique_id': 'AA:BB:CC:DD:EE:01_internet_connection_status',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'temperature',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'outdoor_temperature',
+      'name': 'Outdoor Temperature',
+      'native_unit_of_measurement': <UnitOfTemperature.CELSIUS: '°C'>,
+      'native_value': 27.0,
+      'options': None,
+      'state_class': <SensorStateClass.MEASUREMENT: 'measurement'>,
+      'translation_key': 'outdoor_temperature',
+      'unique_id': 'AA:BB:CC:DD:EE:01_outdoor_temperature',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'enum',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'purify',
+      'name': 'Purify',
+      'native_unit_of_measurement': None,
+      'native_value': 'on',
+      'options': list([
+        'on',
+        'off',
+      ]),
+      'state_class': None,
+      'translation_key': 'purify',
+      'unique_id': 'AA:BB:CC:DD:EE:01_purify',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'duration',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'sleep_timer',
+      'name': 'Sleep Timer',
+      'native_unit_of_measurement': 'h',
+      'native_value': 1.0,
+      'options': None,
+      'state_class': <SensorStateClass.MEASUREMENT: 'measurement'>,
+      'translation_key': 'sleep_timer',
+      'unique_id': 'AA:BB:CC:DD:EE:01_sleep_timer',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'split_version',
+      'name': 'Split version',
+      'native_unit_of_measurement': None,
+      'native_value': '201801',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'split_version',
+      'unique_id': 'AA:BB:CC:DD:EE:01_split_version',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'energy',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'used_power',
+      'name': 'Electrical Consumption',
+      'native_unit_of_measurement': 'kWh',
+      'native_value': 12.5,
+      'options': None,
+      'state_class': <SensorStateClass.TOTAL_INCREASING: 'total_increasing'>,
+      'translation_key': 'used_power',
+      'unique_id': 'AA:BB:CC:DD:EE:01_used_power',
+    }),
+    dict({
+      'available': True,
+      'device_class': 'duration',
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': None,
+      'key': 'used_time',
+      'name': 'Usage Time',
+      'native_unit_of_measurement': 'h',
+      'native_value': 34.5,
+      'options': None,
+      'state_class': <SensorStateClass.TOTAL_INCREASING: 'total_increasing'>,
+      'translation_key': 'used_time',
+      'unique_id': 'AA:BB:CC:DD:EE:01_used_time',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.DIAGNOSTIC: 'diagnostic'>,
+      'has_entity_name': True,
+      'icon': 'mdi:eye',
+      'key': 'wifi_connection_status',
+      'name': 'Wifi Connection Status',
+      'native_unit_of_measurement': None,
+      'native_value': '1',
+      'options': None,
+      'state_class': None,
+      'translation_key': 'wifi_connection_status',
+      'unique_id': 'AA:BB:CC:DD:EE:01_wifi_connection_status',
+    }),
+  ])
+# ---
+# name: test_switch_platform_snapshot
+  list([
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': True,
+      'key': 'auto_clean',
+      'translation_key': 'auto_clean',
+      'unique_id': 'AA:BB:CC:DD:EE:01_auto_clean',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': <EntityCategory.CONFIG: 'config'>,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': False,
+      'key': 'beep',
+      'translation_key': 'beep',
+      'unique_id': 'AA:BB:CC:DD:EE:01_beep',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': False,
+      'key': 'light',
+      'translation_key': 'light',
+      'unique_id': 'AA:BB:CC:DD:EE:01_light',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': True,
+      'key': 'purify',
+      'translation_key': 'purify',
+      'unique_id': 'AA:BB:CC:DD:EE:01_purify',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': True,
+      'key': 'smart_on',
+      'translation_key': 'smart_on',
+      'unique_id': 'AA:BB:CC:DD:EE:01_smart_on',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': False,
+      'key': 'sterilize',
+      'translation_key': 'sterilize',
+      'unique_id': 'AA:BB:CC:DD:EE:01_sterilize',
+    }),
+    dict({
+      'available': True,
+      'device_class': None,
+      'device_info': dict({
+        'connections': list([
+          list([
+            'mac',
+            'aa:bb:cc:dd:ee:01',
+          ]),
+        ]),
+        'identifiers': list([
+          list([
+            'climate_ip',
+            'AA:BB:CC:DD:EE:01',
+          ]),
+        ]),
+        'manufacturer': 'Samsung',
+        'name': 'Living Room AC',
+      }),
+      'entity_category': None,
+      'has_entity_name': True,
+      'icon': 'mdi:toggle-switch',
+      'is_on': False,
+      'key': 'weather',
+      'translation_key': 'weather',
+      'unique_id': 'AA:BB:CC:DD:EE:01_weather',
+    }),
+  ])
+# ---
