@@ -26,6 +26,10 @@
 ### Quality Assurance
 - **Verified Test & Coverage Baseline**: **682 passed** unit tests (0 failed) with **97.99% total coverage** (**100%** on `config_flow.py`, `config_flow_dhcp.py`, and `diagnostics.py`), passing all Home Assistant Core 2026.10 toolchain checks (`ruff`, `mypy`, `pylint`, `hassfest`, `translations`, `licenses`, and `prek`).
 
+### Acknowledgments
+- Special thanks to **[@porech](https://github.com/porech)** and **[@ale-rinaldi](https://github.com/ale-rinaldi)**, creators and maintainers of [`porech/samsung_ac_dplug`](https://github.com/porech/samsung_ac_dplug) and [`porech/pysamsung-dplug`](https://github.com/porech/pysamsung-dplug), whose open-source DPLUG/AC14K (Port 2878) protocol research and implementation directly inspired and informed the `AC_ADD2_OPTIONCODE` capability decoding, `used_time` / `sleep_timer` / `outdoor_temperature` / `filter_life` / `device_clock` fixes, DHCP OUI discovery, and legacy cloud-shutdown workarounds.
+- Thanks as well to **[@adfhogan](https://github.com/adfhogan)** and **[@surgeon84fr](https://github.com/surgeon84fr)** (alongside **[@ale-rinaldi](https://github.com/ale-rinaldi)**) for their packet captures and root-cause analysis of the December 1, 2026 cloud shutdown in [`porech/samsung_ac_dplug#33`](https://github.com/porech/samsung_ac_dplug/issues/33).
+
 ## [10.0.2b3] - 2026-12-09
 
 ### Samsung 2878 Resilience, Long-Term Statistics & Polling Fixes
