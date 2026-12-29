@@ -18,7 +18,7 @@ This release introduces native **DHCP auto-discovery** for Samsung Wi-Fi air con
 * 🔍 **DHCP Auto-Discovery & Flow Coordination (`manifest.json`, `config_flow_dhcp.py`, `config_flow_helpers.py`, `quality_scale.yaml`):** Detects Samsung AC units via Wi-Fi OUI matchers and parallel TCP port `2878`/`8888` probing, updates existing entry IPs automatically on DHCP lease changes, respects ignored entries, and aborts matching pending DHCP flows upon manual setup completion.
 * 🔑 **Pairing Token Backup (`config_flow_helpers.py`, `strings.json`, `translations/*.json`):** Adds a `save_token` step displaying newly acquired pairing tokens so users can store them for future setups without repeating physical pairing.
 * 🧩 **Samsung Port 2878 Dynamic Capabilities & Diagnostics (`diagnostics.py`, `controller_yaml.py`, `samsung_2878.py`, `samsung_2878.yaml`):** Decodes 16-bit `AC_ADD2_OPTIONCODE` flags (`decoded_option_code` in diagnostics), dynamically gates modes/presets/switches/sensors, detects `DPLUG-1.6`/`DRC-1.00` protocol versions and `device_clock` UTC timestamps, adds dynamic °C/°F `min_temp`/`max_temp` bounds, and exposes presence-gated switches (`light`, `sterilize`, `smart_on`, `weather`), sensors (`humidity`, `filter_life`, `device_clock`, `error_code`), preset `dlight_cool`, and fixed-vane swing modes.
-* 🌡️ **Outdoor Temperature Format & Scaling Fix (`options_flow.py`, `samsung_2878.yaml`):** Adds `outdoor_temp_format` (`auto`, `celsius_offset`, `fahrenheit`) for Port 2878 units, guards `filter_use_time` against `< 0` / `>= 10000` sentinels, and corrects `used_time` (`AC_ADD2_USEDTIME`) from `raw / 60` to `raw / 10` (tenths of an hour → hours; existing Port 2878 users may see a one-time 6× step increase in long-term statistics).
+* 🌡️ **Outdoor Temperature Format & `used_time` Scaling Fix (`options_flow.py`, `samsung_2878.yaml`):** Adds `outdoor_temp_format` (`auto`, `celsius_offset`, `fahrenheit`) for Port 2878 units and guards `filter_use_time` against `< 0` / `>= 10000` sentinels. **Long-Term Statistics note (Port 2878 only):** `AC_ADD2_USEDTIME` is reported in tenths of an hour (not minutes), so `used_time` now divides by `10` instead of `60` (e.g., raw `21995` → `2199.5 h` instead of `366.6 h`) and ignores `< 0` sentinels. Because it is `total_increasing`, existing Port 2878 users will see a one-time 6× jump (`+5×` spike) on upgrade; fix it if needed via **Developer Tools → Statistics → Adjust a statistic** on that single hour (subsequent increments will be exact).
 * 🧹 **Duplicate-Switch Sensor Fix & Legacy Cleanup (`samsung_2878.yaml`, `connection_request*.py`):** Removes duplicate `type: switch` entries from `device.sensors` (with regression test guard) and strips redundant retry loops from legacy synchronous engines.
 * 🧪 **Verified Core 2026.10 Baseline:** **682 passed unit tests** (0 failed) with **97.99% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
 
@@ -41,17 +41,37 @@ This integration supports multiple hardware generations of Samsung Air Condition
 
 > [!WARNING]
 > **Samsung Smart Appliance Legacy Cloud Shutdown (December 1, 2026) — Action Recommended for Port `2878` Units:**
-> Samsung permanently shut down the legacy **Samsung Smart Appliance** cloud service (`s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com`) on **December 1, 2026**, replacing those endpoints with a static shutdown notice page.
+> Samsung permanently shut down the legacy **Samsung Smart Appliance** cloud service (`device-auth`, `s1`, `s3`, and `www.samsungsmartappliance.com`) on **December 1, 2026**, replacing those endpoints with a static shutdown notice page.
 >
-> On 2012–2015 Samsung RAC units (`samsung_2878`), the legacy firmware may enter a **~30-second Wi-Fi disconnect/reset loop** when trying to reach those decommissioned endpoints (causing repeated 10–15 s ICMP/TCP dropouts and `Connection lost` reconnects).
+> On 2012–2015 Samsung RAC units (`samsung_2878`), the legacy firmware may enter a **~30-second Wi-Fi disconnect/reset loop** when trying to reach those decommissioned endpoints (causing repeated 10–15 s ICMP/TCP dropouts and `Connection lost` reconnects). Because `climate_ip` communicates **100% locally over LAN (Port 2878)**, choose one of the two mitigations below:
 >
-> Because `climate_ip` communicates **100% locally over LAN (Port 2878)**, you can completely stop this loop by blocking both domains at DNS level (`NXDOMAIN`) or blocking WAN/Internet access for the AC on your router while keeping LAN access open:
-> * **AdGuard Home** (Custom filtering rules, replacing `192.168.1.50` with your AC's static IP and ensuring filtering is enabled for that client):
+> **Option 1 (Recommended — Full Local Keepalive Responder via [`ismaelrivas/ha-samsung-ac-keepalive`](https://github.com/ismaelrivas/ha-samsung-ac-keepalive)):**
+> On some Port 2878 firmwares, plain `NXDOMAIN` blocking still causes ~5 s DNS query storms or ~10–60 s TLS 1.0 retry loops. Install the companion **Samsung AC Keepalive** Home Assistant App (or standalone Docker container from [`ismaelrivas/ha-samsung-ac-keepalive`](https://github.com/ismaelrivas/ha-samsung-ac-keepalive)), which answers both HTTP `/OpenAPI/service/cerm/device/test` (`200 OK`) and legacy TLS 1.0 `/openapi/service/cerm/device/auth/seedkey` (`400` XML `2003`) locally. Then add client-scoped rules in **AdGuard Home → Filters → Custom filtering rules** (*not* in `DNS rewrites`, because `DNS rewrites` does not support `$client=`):
+> ```text
+> ||device-auth.samsungsmartappliance.com^$client='192.168.1.50',dnsrewrite=NOERROR;A;<HA_HOST_IP>
+> ||s1.samsungsmartappliance.com^$client='192.168.1.50',dnsrewrite=NOERROR;A;<HA_HOST_IP>
+> ||s3.samsungsmartappliance.com^$client='192.168.1.50',dnsrewrite=NOERROR;A;<HA_HOST_IP>
+> ||www.samsungsmartappliance.com^$client='192.168.1.50',dnsrewrite=NOERROR;A;<HA_HOST_IP>
+> ```
+> Optional NTP rewrite to keep the AC's internal clock (and the `device_clock` sensor) synchronized:
+> ```text
+> ||time.nuri.net^$client='192.168.1.50',dnsrewrite=NOERROR;CNAME;pool.ntp.org
+> ```
+> * Replace `192.168.1.50` with your AC's static IP and `<HA_HOST_IP>` with your Home Assistant / Docker host IP.
+> * Ensure the AC uses AdGuard Home as its DNS server (via your router's DHCP settings).
+> * If the AC is added as a *Persistent client* in AdGuard Home with custom settings (`Use global settings` disabled), verify that **Filtering** is enabled for that client so custom rules are evaluated.
+> * If the AdGuard Home add-on has `ssl: true`, disable unused AdGuard HTTPS or change its HTTPS port so host port `443/tcp` is free (see the add-on's `DOCS.md` for port-conflict options).
+>
+> **Option 2 (Lightweight Fallback — DNS `NXDOMAIN` or Router WAN Block):**
+> If you cannot free ports `80`/`443` for the keepalive responder, block those domains at DNS level or block outbound WAN traffic for the AC while keeping LAN access open:
+> * **AdGuard Home** (**Filters → Custom filtering rules**, replacing `192.168.1.50` with your AC's static IP and ensuring **Filtering** is enabled for that client):
 >   ```text
+>   ||device-auth.samsungsmartappliance.com^$client='192.168.1.50'
 >   ||s1.samsungsmartappliance.com^$client='192.168.1.50'
+>   ||s3.samsungsmartappliance.com^$client='192.168.1.50'
 >   ||www.samsungsmartappliance.com^$client='192.168.1.50'
 >   ```
-> * **Pi-hole / Local DNS:** Add `s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com` to the blocklist (globally or scoped to the AC's client group).
+> * **Pi-hole / Local DNS:** Add `device-auth.samsungsmartappliance.com`, `s1.samsungsmartappliance.com`, `s3.samsungsmartappliance.com`, and `www.samsungsmartappliance.com` to the blocklist (globally or scoped to the AC's client group).
 > * **Router Firewall:** Block outbound Internet (WAN) access for the AC's static IP/MAC while allowing local LAN traffic to Home Assistant.
 
 ---
@@ -383,8 +403,9 @@ logger:
   * Verify local IP reachability using ping or by checking port availability (`Test-NetConnection <IP> -Port 8888` on Windows, or `nc -zv <IP> 8888` on Linux).
   * Check that client isolation (AP isolation) is disabled in your router settings.
 * **Port 2878 Disconnecting Every ~30 Seconds (`Frequent disconnections detected`):**
-  * Caused by Samsung's December 1, 2026 shutdown of the legacy `samsungsmartappliance.com` cloud endpoints.
-  * Block `s1.samsungsmartappliance.com` and `www.samsungsmartappliance.com` in AdGuard Home / Pi-hole (returning `NXDOMAIN`), or block outbound Internet (WAN) access for the AC in your router firewall while keeping LAN access enabled.
+  * Caused by Samsung's December 1, 2026 shutdown of the legacy `samsungsmartappliance.com` cloud endpoints (`device-auth`, `s1`, `s3`, `www`).
+  * **Recommended fix:** Install the companion [`ismaelrivas/ha-samsung-ac-keepalive`](https://github.com/ismaelrivas/ha-samsung-ac-keepalive) Home Assistant App (or Docker responder) and point those domains to your host via **AdGuard Home → Filters → Custom filtering rules** (`dnsrewrite=NOERROR;A;<HA_HOST_IP>`, with client **Filtering** enabled) or Pi-hole Local DNS.
+  * **Fallback:** Block `device-auth`, `s1`, `s3`, and `www.samsungsmartappliance.com` with `NXDOMAIN` in AdGuard Home / Pi-hole, or block outbound Internet (WAN) access for the AC on your router firewall while keeping LAN access enabled.
 * **Token Acquisition Fails on Port 2878:**
   * Ensure the unit is plugged into mains power but **powered OFF (standby)** before clicking Submit.
   * When prompted in the UI, press the physical **Power** button on the original Samsung remote control within 30 seconds.
