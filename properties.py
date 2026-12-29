@@ -34,7 +34,9 @@ from .const import (
     CONFIG_DEVICE_CONNECTION_TEMPLATE,
     CONFIG_DEVICE_NAME,
     CONFIG_DEVICE_OPERATION_NUMBER_MAX,
+    CONFIG_DEVICE_OPERATION_NUMBER_MAX_TEMPLATE,
     CONFIG_DEVICE_OPERATION_NUMBER_MIN,
+    CONFIG_DEVICE_OPERATION_NUMBER_MIN_TEMPLATE,
     CONFIG_DEVICE_OPERATION_TEMP_UNIT_TEMPLATE,
     CONFIG_DEVICE_OPERATION_VALUE,
     CONFIG_DEVICE_OPERATION_VALUES,
@@ -1377,7 +1379,7 @@ class BasicDeviceOperation(DeviceOperation):
             return False
 
         rendered = render_template(template, device_state=device_state)
-        return str(rendered).lower() == VALIDATION_SUCCESS_TOKEN
+        return str(rendered).strip().lower() == VALIDATION_SUCCESS_TOKEN
 
 
 @register_property
@@ -1563,6 +1565,8 @@ class TemperatureOperation(BasicNumericOperation):
         """Initialise the temperature operation."""
         super().__init__(name, connection, controller, status_getter)
         self._unit_template: Template | None = None
+        self._min_template: Template | None = None
+        self._max_template: Template | None = None
         self._device_unit = UnitOfTemperature.CELSIUS
         self._hass_unit = UnitOfTemperature.CELSIUS
 
@@ -1589,6 +1593,14 @@ class TemperatureOperation(BasicNumericOperation):
             self._unit_template = Template(
                 node[CONFIG_DEVICE_OPERATION_TEMP_UNIT_TEMPLATE], self._controller.hass
             )
+        if node is not None and CONFIG_DEVICE_OPERATION_NUMBER_MIN_TEMPLATE in node:
+            self._min_template = Template(
+                node[CONFIG_DEVICE_OPERATION_NUMBER_MIN_TEMPLATE], self._controller.hass
+            )
+        if node is not None and CONFIG_DEVICE_OPERATION_NUMBER_MAX_TEMPLATE in node:
+            self._max_template = Template(
+                node[CONFIG_DEVICE_OPERATION_NUMBER_MAX_TEMPLATE], self._controller.hass
+            )
         return True
 
     def calculate_value_from_state(self, device_state: dict[str, Any] | None) -> Any:
@@ -1597,7 +1609,10 @@ class TemperatureOperation(BasicNumericOperation):
         if self._unit_template is not None and device_state is not None:
             try:
                 unit = render_template(self._unit_template, device_state=device_state)
-                device_unit = _parse_temperature_unit(unit)
+                if unit is not None and (
+                    not isinstance(unit, str) or unit.strip() != ""
+                ):
+                    device_unit = _parse_temperature_unit(unit)
             except TemplateError as err:
                 _LOGGER.error(
                     "%s Error rendering unit template for %s: %s",
@@ -1629,7 +1644,11 @@ class TemperatureOperation(BasicNumericOperation):
         v = None
         if self.status_template is not None and device_state is not None:
             try:
-                v = render_template(self.status_template, device_state=device_state)
+                v = render_template(
+                    self.status_template,
+                    device_state=device_state,
+                    device_unit=str(device_unit),
+                )
                 if isinstance(v, str):
                     v = v.strip()
             except TemplateError as err:
@@ -1684,7 +1703,10 @@ class TemperatureOperation(BasicNumericOperation):
         if self._unit_template is not None and device_state is not None:
             try:
                 unit = render_template(self._unit_template, device_state=device_state)
-                self._device_unit = _parse_temperature_unit(unit)
+                if unit is not None and (
+                    not isinstance(unit, str) or unit.strip() != ""
+                ):
+                    self._device_unit = _parse_temperature_unit(unit)
             except TemplateError as err:
                 raise HomeAssistantError(
                     f"Could not render unit template: {err}",
@@ -1706,10 +1728,57 @@ class TemperatureOperation(BasicNumericOperation):
                     },
                 ) from e
 
+        if device_state is not None:
+            min_bound = self._render_boundary_template(self._min_template, device_state)
+            if min_bound is not None:
+                self._min = min_bound
+            max_bound = self._render_boundary_template(self._max_template, device_state)
+            if max_bound is not None:
+                self._max = max_bound
+
         v = self.calculate_value_from_state(device_state)
         if v is not None:
             self.value = v
         return self.value
+
+    def _render_boundary_template(
+        self, tmpl: Template | None, device_state: dict[str, Any]
+    ) -> float | None:
+        """Render an optional min/max boundary template into a float."""
+        if tmpl is None:
+            return None
+        try:
+            rendered_bound = render_template(
+                tmpl,
+                device_state=device_state,
+                device_unit=str(self._device_unit),
+            )
+            if rendered_bound is None or (
+                isinstance(rendered_bound, str) and rendered_bound.strip() == ""
+            ):
+                return None
+            if not isinstance(rendered_bound, bool):
+                return float(rendered_bound)
+        except (TemplateError, TypeError, ValueError) as err:
+            raise HomeAssistantError(
+                f"Could not render boundary template: {err}",
+                translation_domain=DOMAIN,
+                translation_key=ERR_TEMPLATE_RENDER_FAILED,
+                translation_placeholders={
+                    "property": str(self.id),
+                    "error": str(err),
+                },
+            ) from err
+
+        raise HomeAssistantError(
+            f"Could not render boundary template: invalid boolean {rendered_bound}",
+            translation_domain=DOMAIN,
+            translation_key=ERR_TEMPLATE_RENDER_FAILED,
+            translation_placeholders={
+                "property": str(self.id),
+                "error": str(rendered_bound),
+            },
+        )
 
     def _convert_dev_to_hass_with_unit(
         self, dev_value: Any, device_unit: str
@@ -1744,11 +1813,11 @@ class TemperatureOperation(BasicNumericOperation):
                 f"Invalid payload: Cannot set temperature to '{ha_value}'"
             ) from e
 
-        if self._min is not None:
-            v = max(v, self._min)
-        if self._max is not None:
-            v = min(v, self._max)
-
-        return float(
+        dev_v = float(
             TemperatureConverter.convert(v, self._hass_unit, self._device_unit)
         )
+        if self._min is not None:
+            dev_v = max(dev_v, self._min)
+        if self._max is not None:
+            dev_v = min(dev_v, self._max)
+        return dev_v

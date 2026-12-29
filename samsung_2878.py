@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine
 import contextlib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import logging
 import os
 from pathlib import Path
@@ -30,10 +31,12 @@ from homeassistant.helpers.template import Template
 from .connection import Connection, register_connection
 from .const import (
     CONF_CERT,
+    CONF_OUTDOOR_TEMP_FORMAT,
     CONFIG_DEVICE_CONNECTION_PARAMS,
     CONFIG_DEVICE_CONNECTION_TEMPLATE,
     CONFIG_DEVICE_POWER_TEMPLATE,
     DEFAULT_CONF_CERT_FILE,
+    DEFAULT_OUTDOOR_TEMP_FORMAT,
     DOMAIN,
     GLOBAL_HTTP_TIMEOUT,
     ISSUE_SAMSUNG_2878_FREQUENT_DISCONNECTIONS,
@@ -66,6 +69,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Precompiled regex for parsing XML attributes
 ERROR_CODE_RE = re.compile(r'ErrorCode="(\d+)"')
+START_FROM_RE = re.compile(r'StartFrom="([^"]+)"')
 
 CONNECTION_TYPE_S2878 = "samsung_2878"
 CONF_DUID = "duid"
@@ -105,6 +109,9 @@ OFFLINE_PANIC_MSG = "Host unreachable after multiple retry attempts."
 
 # --- Configuration / diagnostics keys ---
 KEY_DEVICE_ID = "device_id"
+KEY_PROTOCOL_VERSION = "_protocol_version"
+KEY_DEVICE_CLOCK = "_device_clock"
+KEY_OUTDOOR_TEMP_FORMAT = "_outdoor_temp_format"
 KEY_SSL_CONFIG = "_ssl_config_2878"
 KEY_PREFERRED_CONNECTION = "preferred_connection"
 KEY_CERT = "cert"
@@ -169,6 +176,19 @@ def _resolve_cert_path(cert: str) -> str:
     return cert
 
 
+def _parse_start_from(auth_response: str) -> str | None:
+    """Parse AuthToken StartFrom (YYYY-MM-DD/HH:MM:SS UTC) into an ISO 8601 UTC string."""
+    match = START_FROM_RE.search(auth_response)
+    if match is None:
+        return None
+    raw_ts = match.group(1).strip()
+    try:
+        parsed = datetime.strptime(raw_ts, "%Y-%m-%d/%H:%M:%S")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC).isoformat()
+
+
 def _create_keepalive_socket() -> socket.socket:
     """Create a non-blocking TCP socket with keep-alive probes enabled."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -207,6 +227,9 @@ class ConnectionSamsung2878(Connection):
     _flap_suppression_active: bool = False
     _suppressed_reconnect_cycles: int = 0
     _flapping_repair_created: bool = False
+    _protocol_version: str | None = None
+    _device_clock: str | None = None
+    _outdoor_temp_format: str = DEFAULT_OUTDOOR_TEMP_FORMAT
 
     def __init__(
         self,
@@ -232,6 +255,9 @@ class ConnectionSamsung2878(Connection):
         self._flap_suppression_active = False
         self._suppressed_reconnect_cycles = 0
         self._flapping_repair_created = False
+        self._protocol_version = None
+        self._device_clock = None
+        self._outdoor_temp_format = DEFAULT_OUTDOOR_TEMP_FORMAT
         self.update_configuration_from_hass(hass_config)
 
     def set_controller_ref(self, controller: Any) -> None:
@@ -264,6 +290,16 @@ class ConnectionSamsung2878(Connection):
     def is_push_supported(self) -> bool:
         """Return True indicating this connection type supports push updates."""
         return True
+
+    @property
+    def protocol_version(self) -> str | None:
+        """Return the detected 2878 protocol greeting (DPLUG-1.6 or DRC-1.00)."""
+        return self._protocol_version
+
+    @property
+    def device_clock(self) -> str | None:
+        """Return the last AuthToken StartFrom UTC timestamp ISO string."""
+        return self._device_clock
 
     @property
     def _poll_command(self) -> str:
@@ -341,6 +377,10 @@ class ConnectionSamsung2878(Connection):
             mac = hass_config.get(CONF_MAC)
             raw_token = hass_config.get(CONF_TOKEN)
             raw_ip = hass_config.get(CONF_IP_ADDRESS)
+            raw_outdoor_fmt = hass_config.get(CONF_OUTDOOR_TEMP_FORMAT)
+            self._outdoor_temp_format = (
+                str(raw_outdoor_fmt) if raw_outdoor_fmt else DEFAULT_OUTDOOR_TEMP_FORMAT
+            )
             self._cfg = ConnectionConfig(
                 host=raw_ip,
                 port=hass_config.get(CONF_PORT, 2878),
@@ -603,9 +643,8 @@ class ConnectionSamsung2878(Connection):
                         )  # pragma: no mutate
             finally:
                 if writer and not writer_closed:
-                    with contextlib.suppress(
-                        ConnectionResetError, ssl.SSLError, OSError
-                    ):
+                    # OSError covers ConnectionResetError and ssl.SSLError.
+                    with contextlib.suppress(OSError):
                         writer.close()
 
     def _commit_negotiated_ssl_config(self) -> None:
@@ -788,6 +827,13 @@ class ConnectionSamsung2878(Connection):
                 "Handshake failed: Did not receive expected initial message"
             )
 
+        if PROTOCOL_2878_DRC in initial_msg:
+            self._protocol_version = PROTOCOL_2878_DRC
+            self._device_status[KEY_PROTOCOL_VERSION] = PROTOCOL_2878_DRC
+        elif PROTOCOL_2878_DPLUG in initial_msg:
+            self._protocol_version = PROTOCOL_2878_DPLUG
+            self._device_status[KEY_PROTOCOL_VERSION] = PROTOCOL_2878_DPLUG
+
     async def _authenticate(self) -> bool:
         """Send the auth command; return False on a session collision."""
         if not self._connection_init_template:
@@ -819,6 +865,9 @@ class ConnectionSamsung2878(Connection):
         if not auth_response:
             raise AuthError("Authentication failed: No response from device")
         if PROTOCOL_2878_STATUS_OK in auth_response:
+            if parsed_clock := _parse_start_from(auth_response):
+                self._device_clock = parsed_clock
+                self._device_status[KEY_DEVICE_CLOCK] = parsed_clock
             return True
         # Handle InvalidateAccount (Session Collision) gracefully
         if PROTOCOL_2878_INVALIDATE in auth_response:
@@ -1652,4 +1701,7 @@ class ConnectionSamsung2878(Connection):
         # Synchronously return the JSON state we just received.
         # This allows the Coordinator that invoked this method to get the information
         # instantly, building the entities with fresh data instead of "Unknown".
-        return json_dumps(self._device_status), {}
+        payload = dict(self._device_status)
+        if self._outdoor_temp_format != DEFAULT_OUTDOOR_TEMP_FORMAT:
+            payload[KEY_OUTDOOR_TEMP_FORMAT] = self._outdoor_temp_format
+        return json_dumps(payload), {}

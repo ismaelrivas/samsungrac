@@ -1,5 +1,6 @@
 {
     "config": {
+        "flow_title": "{name}",
         "step": {
             "user": {
                 "title": "Seleccionar Tipo de Dispositivo",
@@ -144,6 +145,14 @@
                     "token": "Token de autenticación actualizado.",
                     "cert": "Ruta del archivo de certificado actualizada."
                 }
+            },
+            "dhcp_confirm": {
+                "title": "Aire Acondicionado Samsung Detectado",
+                "description": "Se ha detectado un aire acondicionado Samsung en tu red en **{ip_address}** (MAC `{mac}`, perfil `{device_type}`).\n\n¿Deseas configurarlo ahora?"
+            },
+            "save_token": {
+                "title": "Token Obtenido",
+                "description": "El token de acceso para el dispositivo en **{ip_address}** se ha obtenido y verificado correctamente.\n\nGuarda este token en un lugar seguro para poder pegarlo directamente si vuelves a añadir el dispositivo sin repetir el emparejamiento físico:\n\n```\n{token}\n```\n\nPulsa **Enviar** para finalizar la configuración."
             }
         },
         "progress": {
@@ -185,7 +194,8 @@
             "unknown_error": "Un error inesperado forzó el abandono del proceso de configuración.",
             "reauth_successful": "Reautenticación completada con éxito. Tu dispositivo está listo para usarse.",
             "reconfigure_successful": "Los ajustes de red y conectividad del dispositivo se han actualizado con éxito.",
-            "unique_id_mismatch": "El dispositivo no coincide con el dispositivo configurado previamente."
+            "unique_id_mismatch": "El dispositivo no coincide con el dispositivo configurado previamente.",
+            "not_samsung_ac": "El dispositivo detectado no responde en los puertos de control de aire acondicionado Samsung (2878 o 8888)."
         }
     },
     "options": {
@@ -199,7 +209,8 @@
                     "enable_polling": "Habilitar sondeo periódico",
                     "target_temperature_step": "Paso de Temperatura Objetivo",
                     "temp_native_current": "Unidad Nativa Actual (AC -> HA)",
-                    "temp_native_target": "Unidad Nativa Objetivo (HA -> AC)"
+                    "temp_native_target": "Unidad Nativa Objetivo (HA -> AC)",
+                    "outdoor_temp_format": "Formato de Temperatura Exterior"
                 },
                 "data_description": {
                     "connection_method": "Motor de comunicación: aiohttp (moderno), raw socket (Wi-Fi inestable) o requests (heredado).",
@@ -207,7 +218,8 @@
                     "enable_polling": "Habilitar sondeo periódico en segundo plano del estado del dispositivo.",
                     "target_temperature_step": "Granularidad de ajuste de temperatura para los controles de la interfaz.",
                     "temp_native_current": "Unidad de temperatura reportada por el sensor de la unidad.",
-                    "temp_native_target": "Unidad de temperatura esperada por la unidad para los puntos de consigna."
+                    "temp_native_target": "Unidad de temperatura esperada por la unidad para los puntos de consigna.",
+                    "outdoor_temp_format": "Codificación de la temperatura exterior en unidades de puerto 2878 (Automático detecta las capacidades del equipo, o fuerza desplazamiento Celsius / Fahrenheit)."
                 }
             }
         },
@@ -310,6 +322,13 @@
                 "aiohttp": "Moderno (aiohttp)",
                 "raw": "Robusto (raw socket)"
             }
+        },
+        "outdoor_temp_format": {
+            "options": {
+                "auto": "Automático (detectar de la unidad)",
+                "celsius_offset": "Desplazamiento Celsius (valor - 55)",
+                "fahrenheit": "Fahrenheit (valor °F)"
+            }
         }
     },
     "common": {
@@ -322,7 +341,19 @@
                 "state_attributes": {
                     "preset_mode": {
                         "state": {
-                            "wind_free": "Sin Viento"
+                            "wind_free": "Sin Viento",
+                            "dlight_cool": "Dlight Cool"
+                        }
+                    },
+                    "swing_mode": {
+                        "state": {
+                            "indirect": "Indirecto",
+                            "direct": "Directo",
+                            "center": "Centro",
+                            "wide": "Amplio",
+                            "left": "Izquierda",
+                            "right": "Derecha",
+                            "long": "Largo"
                         }
                     }
                 }
@@ -334,6 +365,9 @@
             },
             "outdoor_temperature": {
                 "name": "Temperatura Exterior"
+            },
+            "humidity": {
+                "name": "Humedad"
             },
             "filter_clean_alarm": {
                 "name": "Alarma Filtro Limpio",
@@ -370,6 +404,12 @@
             },
             "filter_use_time": {
                 "name": "Tiempo de Uso del Filtro"
+            },
+            "filter_life": {
+                "name": "Vida del Filtro"
+            },
+            "device_clock": {
+                "name": "Reloj del Dispositivo"
             },
             "wifi_connection_status": {
                 "name": "Estado Conexión Wi-Fi"
@@ -413,6 +453,18 @@
             },
             "beep": {
                 "name": "Pitido"
+            },
+            "light": {
+                "name": "Luz de Pantalla"
+            },
+            "sterilize": {
+                "name": "Esterilizar"
+            },
+            "smart_on": {
+                "name": "Encendido Inteligente"
+            },
+            "weather": {
+                "name": "Meteorología"
             }
         }
     }

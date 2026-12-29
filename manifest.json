@@ -6,6 +6,14 @@
   ],
   "config_flow": true,
   "dependencies": [],
+  "dhcp": [
+    { "macaddress": "F8042E*" },
+    { "macaddress": "F47B5E*" },
+    { "macaddress": "8425DB*" },
+    { "macaddress": "5CF6DC*" },
+    { "macaddress": "BC8CCD*" },
+    { "registered_devices": true }
+  ],
   "documentation": "https://github.com/ismaelrivas/samsungrac",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/ismaelrivas/samsungrac/issues",
@@ -14,5 +22,5 @@
     "requests==2.34.2",
     "icmplib==3.0.4"
   ],
-  "version": "10.0.2b3"
+  "version": "10.1.0b1"
 }

@@ -52,8 +52,6 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 CONNECTION_TYPE_REQUEST = "request"
 CONNECTION_TYPE_REQUEST_PRINT = "request_print"
 
-REQUEST_MAX_RETRIES: Final = 3
-REQUEST_RETRY_DELAY: Final = 1.0  # seconds
 DEFAULT_REQUEST_TIMEOUT: Final = 30.0
 FAST_FAIL_TIMEOUT_THRESHOLD: Final = 12.0
 FAST_FAIL_FIRST_ATTEMPT_TIMEOUT: Final = 10.0
@@ -119,7 +117,6 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
         super().__init__(hass_config or {}, _logger, hass=hass)
         self._hass = hass
         self._params: dict[str, Any] = {"timeout": DEFAULT_REQUEST_TIMEOUT}
-        self._max_retries = REQUEST_MAX_RETRIES
         self._embedded_command: ConnectionRequestBase | None = (
             None  # An optional nested command.
         )
@@ -256,17 +253,6 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
 
         if self._parent:
             return self._parent.log_prefix
-
-        fallback_id = None
-        if self._controller:
-            fallback_id = (
-                self._controller.config.get("mac")
-                or self._controller.config.get("unique_id")
-                or self._controller.config.get("name")
-            )
-
-        if fallback_id:
-            return f"[{fallback_id[-6:] if len(fallback_id) >= 6 else fallback_id}]"
 
         return "[NO_ID]"
 
@@ -408,16 +394,6 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
 
         return True
 
-    def _has_connection_refused(self, exc: Exception) -> bool:
-        """Recursively check the exception chain for the root cause."""
-        if isinstance(exc, ConnectionRefusedError):
-            return True
-        if exc.__cause__:
-            return self._has_connection_refused(exc.__cause__)  # type: ignore[arg-type]
-        if exc.__context__:
-            return self._has_connection_refused(exc.__context__)  # type: ignore[arg-type]
-        return False
-
     # pylint: disable=import-outside-toplevel,too-many-locals,too-many-branches,too-many-statements
     def execute_internal(  # noqa: C901
         self,
@@ -463,7 +439,8 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                 # The session is already holding the adapter and pool.
                 # We do NOT remount it here to safe-guard connection reuse.
 
-                for attempt in range(REQUEST_MAX_RETRIES):
+                attempt = 0
+                while True:
                     if self._is_closing:
                         _LOGGER.debug(
                             "%s [ConnectionRequest] Connection is closing, aborting request",
@@ -491,10 +468,9 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                         params["headers"] = headers_copy
 
                         _LOGGER.debug(
-                            "%s Request (attempt %s/%s): %s",
+                            "%s Request (attempt %s): %s",
                             self.log_prefix,
                             attempt + 1,
-                            REQUEST_MAX_RETRIES,
                             mask_sensitive_data(params),
                         )
 
@@ -662,17 +638,6 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                         else:
                             return (json_data, True, resp.status_code)
 
-                    except (
-                        *JSON_DECODE_EXCEPTIONS,
-                        requests.exceptions.JSONDecodeError,
-                    ) as e:
-                        _LOGGER.warning(
-                            "%s Parsing response json failed! Not retrying. Error: %s",
-                            self.log_prefix,
-                            e,
-                        )
-                        raise ValueError("Failed to parse JSON response") from e
-
                     except requests.exceptions.HTTPError as e:
                         resp_err: Any = getattr(e, "response", None)
                         status = resp_err.status_code if resp_err is not None else 0
@@ -685,7 +650,7 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                             raise AuthError(
                                 f"Authentication failed with status {status}"
                             ) from e
-                        if 500 <= status < 600 and attempt < REQUEST_MAX_RETRIES - 1:
+                        if 500 <= status < 600:
                             if self._is_closing:
                                 raise ConnectionError("Connection is closing") from e
                             _LOGGER.debug(
@@ -719,43 +684,26 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                             )
                             self._force_close_connection = True
                             self._keep_alive_broken = True
+                            attempt += 1
                             # Continue to next attempt, which will now use Connection: close
-                            if attempt < REQUEST_MAX_RETRIES - 1:
-                                continue
+                            continue
 
-                        # If we were already in force close mode OR ran out of retries
-                        if attempt < REQUEST_MAX_RETRIES - 1:
-                            if self._is_closing:
-                                raise ConnectionError("Connection is closing") from e
-                            _LOGGER.debug(
-                                "%s ReadTimeout error; delegating retry to async loop",
-                                self.log_prefix,
-                            )
-                            raise RetryNextAttempt("ReadTimeout error") from e
-
-                        _LOGGER.warning(
-                            "%s Request timed out (ReadTimeout) after %s attempts",
+                        if self._is_closing:
+                            raise ConnectionError("Connection is closing") from e
+                        _LOGGER.debug(
+                            "%s ReadTimeout error; delegating retry to async loop",
                             self.log_prefix,
-                            REQUEST_MAX_RETRIES,
                         )
-                        raise CannotConnect("Request timed out (ReadTimeout)") from e
+                        raise RetryNextAttempt("ReadTimeout error") from e
 
                     except requests.exceptions.Timeout as e:
-                        if attempt < REQUEST_MAX_RETRIES - 1:
-                            if self._is_closing:
-                                raise ConnectionError("Connection is closing") from e
-                            _LOGGER.debug(
-                                "%s Request timed out; delegating retry to async loop",
-                                self.log_prefix,
-                            )
-                            raise RetryNextAttempt("Timeout error") from e
-
-                        _LOGGER.warning(
-                            "%s Request timed out after %s attempts",
+                        if self._is_closing:
+                            raise ConnectionError("Connection is closing") from e
+                        _LOGGER.debug(
+                            "%s Request timed out; delegating retry to async loop",
                             self.log_prefix,
-                            REQUEST_MAX_RETRIES,
                         )
-                        raise CannotConnect("Request timed out") from e
+                        raise RetryNextAttempt("Timeout error") from e
 
                     except requests.exceptions.ConnectionError as e:
                         # --- ADAPTIVE RECOVERY for Connection Errors (e.g. RemoteDisconnected) ---
@@ -767,39 +715,18 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                                 str(e),
                             )
                             self._force_close_connection = True
-                            if attempt < REQUEST_MAX_RETRIES - 1:
-                                # Retry immediately without sleep by yielding execution back
-                                raise RetryNextAttempt(
-                                    "ConnectionError logic switched to close mode"
-                                ) from e
-
-                        if attempt < REQUEST_MAX_RETRIES - 1:
-                            if self._is_closing:
-                                raise ConnectionError("Connection is closing") from e
-                            _LOGGER.debug(
-                                "%s Connection error; delegating retry to async loop",
-                                self.log_prefix,
-                            )
-                            raise RetryNextAttempt("Connection error") from e
-
-                        if self._has_connection_refused(e):
-                            _LOGGER.debug(
-                                "%s Connection refused after %s attempts. "
-                                "Device is likely offline or IP is incorrect",
-                                self.log_prefix,
-                                REQUEST_MAX_RETRIES,
-                            )
-                            raise CannotConnect(
-                                "Connection refused (device unreachable or offline)"
+                            # Retry immediately without sleep by yielding execution back
+                            raise RetryNextAttempt(
+                                "ConnectionError logic switched to close mode"
                             ) from e
 
-                        _LOGGER.warning(
-                            "%s Connection error after %s attempts: %s",
+                        if self._is_closing:
+                            raise ConnectionError("Connection is closing") from e
+                        _LOGGER.debug(
+                            "%s Connection error; delegating retry to async loop",
                             self.log_prefix,
-                            REQUEST_MAX_RETRIES,
-                            e,
                         )
-                        raise CannotConnect("Failed to establish a connection") from e
+                        raise RetryNextAttempt("Connection error") from e
 
                     except requests.exceptions.RequestException as e:
                         _LOGGER.exception(
@@ -809,9 +736,6 @@ class ConnectionRequestBase(Connection):  # pylint: disable=import-outside-tople
                         raise CannotConnect(
                             f"An unexpected network error occurred: {e}"
                         ) from e
-
-        # Fallback return to satisfy static analysis
-        return (None, False, 0)
 
     def execute(
         self,

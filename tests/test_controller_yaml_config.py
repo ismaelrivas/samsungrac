@@ -838,12 +838,29 @@ async def test_async_finish_initialization_temperature_units_and_survivor_sniper
     target_prop.id = ATTR_TEMPERATURE
     target_prop.device_class = "temperature"
 
+    min_prop = MagicMock()
+    min_prop.id = "min_temp"
+    min_prop.device_class = "temperature"
+
+    max_prop = MagicMock()
+    max_prop.id = "max_temp"
+    max_prop.device_class = "temperature"
+
     current_prop = MagicMock()
     current_prop.id = "current_temperature"
     current_prop.device_class = "temperature"
 
+    loader._parsed_yaml_config[CONFIG_DEVICE][CONFIG_DEVICE_ATTRIBUTES] = {
+        "min_temp": {"type": "temperature"},
+        "max_temp": {"type": "temperature"},
+    }
+
     def fake_create(key, *args):
-        return target_prop if key == "target_temp" else current_prop
+        return {
+            "target_temp": target_prop,
+            "min_temp": min_prop,
+            "max_temp": max_prop,
+        }.get(key, current_prop)
 
     with patch(
         "custom_components.climate_ip.controller_yaml_config.create_property",
@@ -856,6 +873,8 @@ async def test_async_finish_initialization_temperature_units_and_survivor_sniper
 
         target_prop.set_hass_unit.assert_called_with("Celsius")
         target_prop.set_device_unit.assert_called_with("Fahrenheit")
+        min_prop.set_device_unit.assert_called_with("Fahrenheit")
+        max_prop.set_device_unit.assert_called_with("Fahrenheit")
         current_prop.set_hass_unit.assert_called_with("Celsius")
         current_prop.set_device_unit.assert_called_with("Kelvin")
 

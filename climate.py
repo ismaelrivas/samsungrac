@@ -154,13 +154,15 @@ class ClimateIP(SamsungClimateEntity, ClimateEntity):
         else:
             self._attr_precision = PRECISION_WHOLE
 
-        # Cache static hardware temperature boundaries
-        self._attr_min_temp = self._extract_float_boundary(
-            ATTR_MIN_TEMP, DEFAULT_CLIMATE_IP_TEMP_MIN
-        )
-        self._attr_max_temp = self._extract_float_boundary(
-            ATTR_MAX_TEMP, DEFAULT_CLIMATE_IP_TEMP_MAX
-        )
+    @property
+    def min_temp(self) -> float:
+        """Return the minimum target temperature."""
+        return self._extract_float_boundary(ATTR_MIN_TEMP, DEFAULT_CLIMATE_IP_TEMP_MIN)
+
+    @property
+    def max_temp(self) -> float:
+        """Return the maximum target temperature."""
+        return self._extract_float_boundary(ATTR_MAX_TEMP, DEFAULT_CLIMATE_IP_TEMP_MAX)
 
     def _extract_float_boundary(self, prop_key: str, default_val: float) -> float:
         """Extract and cast numeric boundaries safely."""

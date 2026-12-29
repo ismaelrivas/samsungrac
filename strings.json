@@ -1,5 +1,6 @@
 {
     "config": {
+        "flow_title": "{name}",
         "step": {
             "user": {
                 "title": "Select Device Type",
@@ -144,6 +145,14 @@
                     "token": "Updated authentication token.",
                     "cert": "Updated certificate file path."
                 }
+            },
+            "dhcp_confirm": {
+                "title": "Samsung AC Discovered",
+                "description": "A Samsung Air Conditioner was discovered on your network at **{ip_address}** (MAC `{mac}`, profile `{device_type}`).\n\nWould you like to configure it now?"
+            },
+            "save_token": {
+                "title": "Token Acquired",
+                "description": "The access token for the device at **{ip_address}** has been acquired and verified.\n\nSave this token in a safe place so you can paste it directly if you ever re-add the device without repeating the physical power-on pairing:\n\n```\n{token}\n```\n\nClick **Submit** to finish setup."
             }
         },
         "progress": {
@@ -185,7 +194,8 @@
             "unknown_error": "An unexpected error forced the setup process to abort.",
             "reauth_successful": "Re-authentication was successful. Your device is ready to use.",
             "reconfigure_successful": "The device network and connectivity settings have been successfully updated.",
-            "unique_id_mismatch": "The device does not match the previously configured device."
+            "unique_id_mismatch": "The device does not match the previously configured device.",
+            "not_samsung_ac": "The discovered device does not respond on Samsung AC control ports (2878 or 8888)."
         }
     },
     "options": {
@@ -199,7 +209,8 @@
                     "enable_polling": "Enable Periodic Polling",
                     "target_temperature_step": "Target Temperature Step",
                     "temp_native_current": "Native Current Temp Unit",
-                    "temp_native_target": "Native Target Temp Unit"
+                    "temp_native_target": "Native Target Temp Unit",
+                    "outdoor_temp_format": "Outdoor Temperature Format"
                 },
                 "data_description": {
                     "connection_method": "Communication engine: aiohttp (modern), raw socket (unstable Wi-Fi), or requests (legacy).",
@@ -207,7 +218,8 @@
                     "enable_polling": "Enable periodic background polling of the device state.",
                     "target_temperature_step": "Temperature adjustment granularity for UI controls.",
                     "temp_native_current": "Temperature unit reported by the AC unit sensor.",
-                    "temp_native_target": "Temperature unit expected by the AC unit for setpoints."
+                    "temp_native_target": "Temperature unit expected by the AC unit for setpoints.",
+                    "outdoor_temp_format": "Wire encoding of outdoor temperature for Port 2878 units (Auto detects from unit capability flags, or force Celsius offset / Fahrenheit)."
                 }
             }
         },
@@ -310,6 +322,13 @@
                 "aiohttp": "Modern (aiohttp - Recommended)",
                 "raw": "Robust (raw socket - For unstable Wi-Fi)"
             }
+        },
+        "outdoor_temp_format": {
+            "options": {
+                "auto": "Auto (detect from unit)",
+                "celsius_offset": "Celsius offset (raw - 55)",
+                "fahrenheit": "Fahrenheit (raw °F)"
+            }
         }
     },
     "common": {
@@ -322,7 +341,19 @@
                 "state_attributes": {
                     "preset_mode": {
                         "state": {
-                            "wind_free": "WindFree"
+                            "wind_free": "WindFree",
+                            "dlight_cool": "Dlight Cool"
+                        }
+                    },
+                    "swing_mode": {
+                        "state": {
+                            "indirect": "Indirect",
+                            "direct": "Direct",
+                            "center": "Center",
+                            "wide": "Wide",
+                            "left": "Left",
+                            "right": "Right",
+                            "long": "Long"
                         }
                     }
                 }
@@ -334,6 +365,9 @@
             },
             "outdoor_temperature": {
                 "name": "Outdoor Temperature"
+            },
+            "humidity": {
+                "name": "Humidity"
             },
             "filter_clean_alarm": {
                 "name": "Filter Clean Alarm",
@@ -377,6 +411,12 @@
             "filter_use_time": {
                 "name": "Filter Usage Time"
             },
+            "filter_life": {
+                "name": "Filter Life"
+            },
+            "device_clock": {
+                "name": "Device Clock"
+            },
             "wifi_connection_status": {
                 "name": "Wi-Fi Connection Status"
             },
@@ -413,6 +453,18 @@
             },
             "beep": {
                 "name": "Beep"
+            },
+            "light": {
+                "name": "Display Light"
+            },
+            "sterilize": {
+                "name": "Sterilize"
+            },
+            "smart_on": {
+                "name": "Smart On"
+            },
+            "weather": {
+                "name": "Weather"
             }
         }
     }

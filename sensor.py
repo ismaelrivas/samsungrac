@@ -3,6 +3,7 @@
 This file defines the Home Assistant sensor entities, adapted for DataUpdateCoordinator.
 """
 
+from datetime import datetime
 from decimal import Decimal
 import logging
 import math
@@ -10,12 +11,14 @@ import math
 from homeassistant import const
 from homeassistant.components.sensor import (
     RestoreSensor,
+    SensorDeviceClass,
     SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import ClimateIPConfigEntry
 from .coordinator import SamsungClimateCoordinator
@@ -94,7 +97,7 @@ async def async_setup_entry(
 class ClimateIpSensor(SamsungClimateEntity, RestoreSensor):
     """Representation of a Climate IP sensor defined by YAML."""
 
-    _attr_native_value: str | float | None
+    _attr_native_value: str | float | datetime | None
 
     def __init__(
         self,
@@ -142,11 +145,10 @@ class ClimateIpSensor(SamsungClimateEntity, RestoreSensor):
         if not math.isfinite(restored_val) or restored_val <= 0.0:
             return
 
-        if (
-            self._last_positive_total is None
-            or restored_val > self._last_positive_total
-        ):
+        if self._last_positive_total is None:
             self._last_positive_total = restored_val
+        else:
+            self._last_positive_total = max(self._last_positive_total, restored_val)
 
         if self._attr_native_value == 0.0:
             _LOGGER.debug(
@@ -196,6 +198,29 @@ class ClimateIpSensor(SamsungClimateEntity, RestoreSensor):
             self._attr_native_value = None
             return
 
+        if self.entity_description.device_class == SensorDeviceClass.TIMESTAMP:
+            if isinstance(value, datetime):
+                self._attr_native_value = (
+                    value
+                    if value.tzinfo is not None
+                    else value.replace(tzinfo=dt_util.UTC)
+                )
+                return
+            parsed_dt = dt_util.parse_datetime(str(value))
+            if parsed_dt is None:
+                self._attr_native_value = None
+                _LOGGER.warning(
+                    "%s Could not parse timestamp sensor value for %s: %s",
+                    self.log_prefix,
+                    self.entity_description.key,
+                    value,
+                )  # pragma: no mutate
+                return
+            if parsed_dt.tzinfo is None:
+                parsed_dt = parsed_dt.replace(tzinfo=dt_util.UTC)
+            self._attr_native_value = parsed_dt
+            return
+
         # fmt: off
         is_str = getattr(self._property, "value_is_string", False)  # pragma: no mutate
         # fmt: on
@@ -231,11 +256,7 @@ class ClimateIpSensor(SamsungClimateEntity, RestoreSensor):
                         self.entity_description.key,
                     )  # pragma: no mutate
                     return
-                if (
-                    parsed_value == 0.0
-                    and self._last_positive_total is not None
-                    and self._last_positive_total > 0.0
-                ):
+                if parsed_value == 0.0 and self._last_positive_total is not None:
                     _LOGGER.debug(
                         "%s Ignoring transient zero reading for total_increasing sensor '%s' (last valid: %s)",
                         self.log_prefix,

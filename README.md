@@ -2,7 +2,7 @@
 
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-Core%202026.x%20Ready-blue?style=for-the-badge&logo=home-assistant)
 ![Mutation Score](https://img.shields.io/badge/Mutation%20Score-100%25-brightgreen.svg)
-![Unit Tests](https://img.shields.io/badge/Unit%20Tests-673%20Passed-brightgreen?style=for-the-badge)
+![Unit Tests](https://img.shields.io/badge/Unit%20Tests-682%20Passed-brightgreen?style=for-the-badge)
 ![Quality Scale](https://img.shields.io/badge/Quality%20Scale-Gold%20Master-gold?style=for-the-badge)
 ![HACS](https://img.shields.io/badge/HACS-Custom%20Repository-orange?style=for-the-badge)
 
@@ -10,17 +10,17 @@ A highly resilient, mathematically verified, and asynchronously optimized custom
 
 ---
 
-## 🏆 Version History & Release Notes (v10.0.2b3)
+## 🏆 Version History & Release Notes (v10.1.0b1)
 
-This release hardens Samsung 2878 reconnection stability and sensor data integrity under rapid Wi-Fi module reboot loops: guarding `TOTAL_INCREASING` energy/usage sensors and diagnostic templates against unsynced boot-frame zeros, enforcing a 30s single-dispatch unavailability grace period, preventing spurious TLS cipher/certificate drift, throttling reconnect log bursts, and adding 300s hysteresis for `device_offline_*` repair issues—backed by **673 passed unit tests** (**97.83% total coverage**, **100%** on `config_flow.py` and `diagnostics.py`).
+This release introduces native **DHCP auto-discovery** for Samsung Wi-Fi air conditioners (promoting Gold Quality Scale `discovery` and `discovery-update-info` to `done`), a **`save_token`** backup step after pairing, full **Port 2878 `AC_ADD2_OPTIONCODE` capability decoding**, dynamic °C/°F boundaries, an **`outdoor_temp_format`** option, new sensors/switches/fixed-vane swing modes, and legacy engine cleanup—backed by **682 passed unit tests** (**97.99% total coverage**, **100%** on `config_flow.py`, `config_flow_dhcp.py`, and `diagnostics.py`).
 
 **Engineering Highlights:**
-* 📊 **Long-Term Statistics & Boot-Frame Protection (`sensor.py`, `samsung_2878.yaml`):** `ClimateIpSensor` now inherits `RestoreSensor` to enforce a persisted positive high-water mark on `TOTAL_INCREASING` entities, while `samsung_2878.yaml` suppresses unsynced `"000000"` / `"0"` boot-frame placeholders across `used_power`, `used_time`, `filter_use_time`, `split_version`, and `external_unit_version`.
-* 🛡️ **Single-Dispatch Unavailability & 30s Grace Period (`samsung_2878.py`, `coordinator.py`):** Shared `_async_mark_offline()` and a latched `_force_unavailability_if_needed()` prevent duplicate error callbacks and tolerate short reconnect cycles (`MAX_RECONNECT_RETRIES` = 5 or `>= 2` retries after `OFFLINE_GRACE_SECONDS` = 30s).
-* 🔐 **TLS Config Drift Prevention & Transport Teardown (`samsung_2878.py`):** Distinguishes `_TcpTransportError` from TLS errors so `_connect_ssl()` avoids unnecessary cipher rotation and cached config overwrites on pure TCP or first-retry drops, and aborts hung transports cleanly on `wait_closed()` timeouts.
-* 🪵 **Reconnect Log Noise Reduction & Automatic Cloud-Shutdown Advisory (`samsung_2878.py`, `const.py`, `strings.json`, `translations/*.json`):** Downgrades transient `CannotConnect` write/execute errors to `DEBUG`, rate-limits `Connection lost` / `Connection ready` bursts after 3 disconnects within 300s, and raises an auto-clearing localized `samsung_2878_frequent_disconnections` Repair Issue explaining the DNS/WAN mitigation for Samsung's December 1, 2026 cloud shutdown.
-* 🔔 **Repair Issue Hysteresis (`controller_yaml_polling.py`):** Requires both `>= 3` consecutive polling errors and `>= 300s` continuous offline duration before raising `device_offline_*` repair issues.
-* 🧪 **Verified Core 2026.10 Baseline:** **673 passed unit tests** (0 failed) with **97.83% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
+* 🔍 **DHCP Auto-Discovery & Flow Coordination (`manifest.json`, `config_flow_dhcp.py`, `config_flow_helpers.py`, `quality_scale.yaml`):** Detects Samsung AC units via Wi-Fi OUI matchers and parallel TCP port `2878`/`8888` probing, updates existing entry IPs automatically on DHCP lease changes, respects ignored entries, and aborts matching pending DHCP flows upon manual setup completion.
+* 🔑 **Pairing Token Backup (`config_flow_helpers.py`, `strings.json`, `translations/*.json`):** Adds a `save_token` step displaying newly acquired pairing tokens so users can store them for future setups without repeating physical pairing.
+* 🧩 **Samsung Port 2878 Dynamic Capabilities & Diagnostics (`diagnostics.py`, `controller_yaml.py`, `samsung_2878.py`, `samsung_2878.yaml`):** Decodes 16-bit `AC_ADD2_OPTIONCODE` flags (`decoded_option_code` in diagnostics), dynamically gates modes/presets/switches/sensors, detects `DPLUG-1.6`/`DRC-1.00` protocol versions and `device_clock` UTC timestamps, adds dynamic °C/°F `min_temp`/`max_temp` bounds, and exposes presence-gated switches (`light`, `sterilize`, `smart_on`, `weather`), sensors (`humidity`, `filter_life`, `device_clock`, `error_code`), preset `dlight_cool`, and fixed-vane swing modes.
+* 🌡️ **Outdoor Temperature Format & Scaling Fix (`options_flow.py`, `samsung_2878.yaml`):** Adds `outdoor_temp_format` (`auto`, `celsius_offset`, `fahrenheit`) for Port 2878 units, guards `filter_use_time` against `< 0` / `>= 10000` sentinels, and corrects `used_time` (`AC_ADD2_USEDTIME`) from `raw / 60` to `raw / 10` (tenths of an hour → hours; existing Port 2878 users may see a one-time 6× step increase in long-term statistics).
+* 🧹 **Duplicate-Switch Sensor Fix & Legacy Cleanup (`samsung_2878.yaml`, `connection_request*.py`):** Removes duplicate `type: switch` entries from `device.sensors` (with regression test guard) and strips redundant retry loops from legacy synchronous engines.
+* 🧪 **Verified Core 2026.10 Baseline:** **682 passed unit tests** (0 failed) with **97.99% total coverage** and `ALL GREEN` across Ruff, Mypy, Pylint HA plugins, Hassfest, Translations, Licenses, and Prek.
 
 ---
 
@@ -86,7 +86,10 @@ This integration supports multiple hardware generations of Samsung Air Condition
 
 This integration features a fully native Home Assistant UI Configuration Flow (`config_flow`). **No manual YAML configuration is required.**
 
-### 1. Adding the Device via UI
+### 1. Adding the Device via UI (or DHCP Auto-Discovery)
+Samsung AC units on your local network are **automatically discovered via DHCP** using Samsung Wi-Fi OUI matchers (with parallel TCP probing on ports `2878` and `8888`). When a unit is discovered, Home Assistant displays a confirmation dialog (`dhcp_confirm`) showing its IP, MAC, and detected profile. If an already-configured device receives a new DHCP lease IP, its config entry is updated automatically.
+
+To add a device manually:
 1. In Home Assistant, go to **Settings** -> **Devices & Services**.
 2. Click **+ Add Integration** at the bottom right.
 3. Type **Samsung AC / Climate IP** and select it.
@@ -136,7 +139,7 @@ The following parameters are configured during initial setup or reconfiguration:
 2. **Token Pairing:**
    - Click **Submit** to start pairing.
    - The UI will prompt: *"Press the Power button on the physical AC remote control within 30 seconds."*
-   - Once pressed, the AC sends its authentication token, and setup completes automatically.
+   - Once pressed, the AC sends its authentication token, and setup displays the **`save_token`** confirmation screen so you can copy and back up the token before completing setup.
 
 #### 🔹 SmartThings / EHS (Port 9888/9889)
 1. Enter the IP Address and your API Bearer Token (if generated from the SmartThings Developer Portal or local gateway).
@@ -164,6 +167,7 @@ Click the **Configure** button on any active Climate IP config entry in Home Ass
 | `temp_native_target` | Select | `°C` | `°C`, `°F` | Native temperature unit used by the hardware controller for target setpoint temperature. |
 | `enable_polling` | Boolean | `true` | `true`, `false` | Enable or disable periodic background status polling for this integration instance. |
 | `target_temperature_step` | Select | `0.5` | `0.1°`, `0.5°`, `1.0°` | Granularity for target temperature adjustments in Home Assistant climate entity UI controls. |
+| `outdoor_temp_format` | Select | `auto` | `auto`, `celsius_offset`, `fahrenheit` | Outdoor temperature wire encoding for Port 2878 units (`auto` detects from unit capability flags/bit-7, or forces `raw - 55` Celsius offset / raw Fahrenheit). |
 
 #### ⚙️ Re-Configuration & Custom Settings
 Click the **Configure** button on the integration entry in Home Assistant to open the Options Flow:
@@ -203,21 +207,27 @@ The integration uses protocol-tailored update mechanisms depending on the hardwa
   * `2 Step`
   * `Comfort`
   * `Single User`
+  * `Dlight Cool` (when supported by the unit's option code)
 * **Fan Modes:** `Auto`, `Low`, `Medium`, `High`, `Turbo`.
-* **Swing Modes:** `Off`, `Vertical`, `Horizontal`, `Both`.
+* **Swing Modes:** `Off`, `Vertical`, `Horizontal`, `Both`, plus dynamic fixed-vane modes (`Indirect`, `Direct`, `Center`, `Wide`, `Left`, `Right`, `Long`) when active on Port 2878 units.
 * **Temperature Units:** Dynamic conversion between `°C` and `°F` respecting Home Assistant's unit preferences.
 
 ### 📊 Sensor Entities
 Depending on device capability:
 * **Outdoor Temperature Sensor:** `sensor.samsung_ac_outdoor_temperature` (°C/°F)
+* **Humidity Sensor:** `sensor.samsung_ac_humidity` (%)
 * **Power / Energy Consumption:** `sensor.samsung_ac_power_consumption` (kWh/W)
 * **Filter Cleaning Alarm:** `sensor.samsung_ac_filter_alarm`
 * **Filter Running Time:** `sensor.samsung_ac_filter_time` (Hours)
-* **Operation Code:** `sensor.samsung_ac_operation_code`
+* **Filter Life:** `sensor.samsung_ac_filter_life` (%)
+* **Device Clock:** `sensor.samsung_ac_device_clock` (UTC timestamp on Port 2878)
+* **Error Code / Operation Code:** `sensor.samsung_ac_error_code` / `sensor.samsung_ac_operation_code`
 
 ### 🔘 Switch Entities
+Depending on device capability:
+* **Purify / Auto Clean / Beep:** `switch.<device>_purify`, `switch.<device>_auto_clean`, `switch.<device>_beep`
+* **Display Light / Sterilize / Smart On / Weather (Port 2878, presence-gated):** `switch.<device>_light`, `switch.<device>_sterilize`, `switch.<device>_smart_on`, `switch.<device>_weather`
 * **Quiet Mode Switch:** `switch.samsung_ac_quiet_mode`
-* **Light / Display Control:** `switch.samsung_ac_display_light`
 
 ---
 
@@ -317,7 +327,7 @@ To cleanly and deterministically remove the `climate_ip` integration from your H
    * Go to **Settings** -> **Devices & Services** -> **Integrations**.
    * Locate the **Samsung AC / Climate IP** card.
    * Click on the three dots menu (`⋮`) for the entry and select **Delete**.
-   * Confirm deletion. Home Assistant will execute [`async_unload_entry`](file:///home/cogollo/ha_data/config/custom_components/climate_ip/__init__.py) to cleanly terminate all background tasks, close sockets, and purge memory.
+   * Confirm deletion. Home Assistant will execute `async_unload_entry` to cleanly terminate all background tasks, close sockets, and purge memory.
 
 2. **Remove Integration Files:**
    * **If installed via HACS:** Open **HACS** -> **Integrations** -> **Samsung AC / Climate IP** -> Menu (`⋮`) -> **Remove**.

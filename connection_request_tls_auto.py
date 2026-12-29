@@ -14,10 +14,8 @@ frequent TLS renegotiation.
 
 import asyncio
 from collections.abc import Mapping
-import copy
 import logging
 from pathlib import Path
-import re
 import ssl
 from typing import Any, cast
 from unittest.mock import NonCallableMock
@@ -70,39 +68,6 @@ class SamsungHTTPAdapter(HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)  # type: ignore[no-untyped-call]
 
 
-def _mask_request_params(params: dict[str, Any], _log_prefix: str) -> dict[str, Any]:
-    """Return a copy of request params with sensitive data masked for logging."""
-    masked_params = copy.deepcopy(params)
-    sensitive_keys = [
-        "token",
-        "DeviceToken",
-        "Authorization",
-        "mac",
-        "unique_id",
-        "uuid",
-        "DUID",
-    ]
-
-    headers = masked_params.get("headers")
-    if isinstance(headers, dict):
-        for key, value in headers.items():
-            if key in sensitive_keys and isinstance(value, str) and len(value) > 8:
-                headers[key] = f"***{value[-6:]}"
-
-    json_payload = masked_params.get("json")
-    if isinstance(json_payload, dict):
-        for key, value in json_payload.items():
-            if key in sensitive_keys and isinstance(value, str) and len(value) > 8:
-                json_payload[key] = f"***{value[-6:]}"
-
-    url = masked_params.get("url")
-    if isinstance(url, str):
-        url = re.sub(r"([a-fA-F0-9]{8,})", lambda m: f"***{m.group(1)[-6:]}", url)
-        masked_params["url"] = url
-
-    return masked_params
-
-
 class ConnectionRequestBase(Connection):
     """Base class for connection engines using the requests library."""
 
@@ -119,7 +84,6 @@ class ConnectionRequestBase(Connection):
         """Initialize the base requests connection."""
         super().__init__(hass_config or {}, _logger, hass=hass)
         self._params: dict[str, Any] = {"timeout": timeout}
-        self._max_retries = 3
         self._embedded_command: ConnectionRequestBase | None = None
         self._controller: Any = None
         self._parent: ConnectionRequestBase | None = None
@@ -151,17 +115,6 @@ class ConnectionRequestBase(Connection):
 
         if self._parent:
             return self._parent.log_prefix
-
-        fallback_id = None
-        if self._controller:
-            fallback_id = (
-                self._controller.config.get("mac")
-                or self._controller.config.get("unique_id")
-                or self._controller.config.get("name")
-            )
-
-        if fallback_id:
-            return f"[{fallback_id[-6:] if len(fallback_id) >= 6 else fallback_id}]"
 
         return "[NO_ID]"
 
@@ -375,74 +328,65 @@ class ConnectionRequestBase(Connection):
         params = format_placeholders(params, token, ip_address, effective_dev_id, mac)
 
         with warnings.catch_warnings():
-            for attempt in range(self._max_retries):
-                try:
-                    warnings.filterwarnings("ignore", category=InsecureRequestWarning)
-                    with requests.Session() as session:
-                        if self._insecure_ssl:
-                            session.mount("https://", SamsungHTTPAdapter())
+            try:
+                warnings.filterwarnings("ignore", category=InsecureRequestWarning)
+                with requests.Session() as session:
+                    if self._insecure_ssl:
+                        session.mount("https://", SamsungHTTPAdapter())
 
-                        if self._debug:
-                            _LOGGER.debug(
-                                "%s Executing request (attempt %d/%d) with params: %s",
-                                self.log_prefix,
-                                attempt + 1,
-                                self._max_retries,
-                                mask_sensitive_data(params),
-                            )
-
-                        resp = session.request(**params)
-                        resp.raise_for_status()
-
+                    if self._debug:
                         _LOGGER.debug(
-                            "%s Command successful: %s",
+                            "%s Executing request with params: %s",
                             self.log_prefix,
-                            resp.status_code,
+                            mask_sensitive_data(params),
                         )
-                        return (json_loads(resp.content), True, resp.status_code)
 
-                except (*JSON_DECODE_EXCEPTIONS,) as e:
-                    _LOGGER.warning(
-                        "%s Failed to parse JSON response: %s",
+                    resp = session.request(**params)
+                    resp.raise_for_status()
+
+                    _LOGGER.debug(
+                        "%s Command successful: %s",
                         self.log_prefix,
-                        resp.text,
+                        resp.status_code,
                     )
-                    raise ValueError("Failed to parse JSON response") from e
+                    return (json_loads(resp.content), True, resp.status_code)
 
-                except requests.exceptions.HTTPError as e:
-                    resp_obj = getattr(e, "response", None)
-                    status = resp_obj.status_code if resp_obj is not None else 0
-                    if status in (401, 403):
-                        _LOGGER.debug("%s Auth error: %s", self.log_prefix, e)
-                        raise AuthError(f"Auth failed: {status}") from e
-                    if 500 <= status < 600 and attempt < self._max_retries - 1:
-                        _LOGGER.debug(
-                            "%s Server error (%s); delegating retry to async loop",
-                            self.log_prefix,
-                            status,
-                        )
-                        raise RetryNextAttempt(f"Server error {status}") from e
-                    raise CannotConnect(f"HTTP error {status}") from e
+            except (*JSON_DECODE_EXCEPTIONS,) as e:
+                _LOGGER.warning(
+                    "%s Failed to parse JSON response: %s",
+                    self.log_prefix,
+                    resp.text,
+                )
+                raise ValueError("Failed to parse JSON response") from e
 
-                except requests.exceptions.Timeout as e:
-                    if attempt < self._max_retries - 1:
-                        _LOGGER.warning("%s Timeout, delegating retry", self.log_prefix)
-                        raise RetryNextAttempt("Request timed out") from e
-                    raise CannotConnect("Request timed out") from e
+            except requests.exceptions.HTTPError as e:
+                resp_obj = getattr(e, "response", None)
+                status = resp_obj.status_code if resp_obj is not None else 0
+                if status in (401, 403):
+                    _LOGGER.debug("%s Auth error: %s", self.log_prefix, e)
+                    raise AuthError(f"Auth failed: {status}") from e
+                if 500 <= status < 600:
+                    _LOGGER.debug(
+                        "%s Server error (%s); delegating retry to async loop",
+                        self.log_prefix,
+                        status,
+                    )
+                    raise RetryNextAttempt(f"Server error {status}") from e
+                raise CannotConnect(f"HTTP error {status}") from e
 
-                except requests.exceptions.ConnectionError as e:
-                    if attempt < self._max_retries - 1:
-                        _LOGGER.warning(
-                            "%s Connection error, delegating retry", self.log_prefix
-                        )
-                        raise RetryNextAttempt("Connection error") from e
-                    raise CannotConnect("Failed to establish a connection") from e
+            except requests.exceptions.Timeout as e:
+                _LOGGER.warning("%s Timeout, delegating retry", self.log_prefix)
+                raise RetryNextAttempt("Request timed out") from e
 
-                except requests.exceptions.RequestException as e:
-                    _LOGGER.error("%s Request error: %s", self.log_prefix, e)
-                    raise CannotConnect(f"Network error: {e}") from e
+            except requests.exceptions.ConnectionError as e:
+                _LOGGER.warning(
+                    "%s Connection error, delegating retry", self.log_prefix
+                )
+                raise RetryNextAttempt("Connection error") from e
 
-        return (None, False, 0)
+            except requests.exceptions.RequestException as e:
+                _LOGGER.error("%s Request error: %s", self.log_prefix, e)
+                raise CannotConnect(f"Network error: {e}") from e
 
     def get_diagnostics(self) -> dict[str, Any]:
         """Return diagnostic information about the tls_auto connection."""

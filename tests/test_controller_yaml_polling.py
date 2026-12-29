@@ -149,6 +149,21 @@ def test_pure_network_state_normalization() -> None:
     poller._pure_network_state = {"Devices": ["invalid_string"]}
     assert poller.pure_network_state == {"Devices": ["invalid_string"]}
 
+    # Multi-unit gateways (MIM-H03) list the Wi-Fi kit as Devices[0]: pick unit by id
+    unit_poller = YamlStatePoller(DummyController(device_id="032001001"))
+    unit = {"id": "032001001", "power": "off"}
+    unit_poller._pure_network_state = {
+        "Devices": [
+            {"id": "0", "power": "on"},
+            {"id": "032001000", "power": "on"},
+            unit,
+        ]
+    }
+    assert unit_poller.pure_network_state == unit
+
+    unit_poller.controller.device_id = "99"
+    assert unit_poller.pure_network_state == {"id": "0", "power": "on"}
+
 
 def test_pending_updates_lifecycle() -> None:
     """Test register and instant clear of anti-flicker pending updates."""
@@ -161,6 +176,7 @@ def test_pending_updates_lifecycle() -> None:
     assert "target_temp" not in poller.pending_updates
 
     poller.clear_pending_updates(["non_existent_key"])
+    assert poller.pending_updates == {}
 
 
 def test_values_match_and_prop_helpers() -> None:
@@ -280,12 +296,12 @@ def test_inject_value_into_state_all_paths() -> None:
     poller._get_state_node_from_prop = MagicMock(return_value="target_temp")
     state: dict[str, Any] = {}
     poller._inject_value_into_state(prop, state, 24)
-    assert state["target_temp"] == 24.0
+    assert state == {"target_temp": 24.0}
 
     prop.convert_hass_to_dev.side_effect = Exception("Convert error")
     state2: dict[str, Any] = {}
     poller._inject_value_into_state(prop, state2, 24)
-    assert state2["target_temp"] == 24
+    assert state2 == {"target_temp": 24}
 
     prop_tmpl = MagicMock(id="sleep")
     del prop_tmpl.convert_hass_to_dev
@@ -296,7 +312,7 @@ def test_inject_value_into_state_all_paths() -> None:
     prop_tmpl.connection_template = '{"json": {"options": ["Sleep_5"]}}'
     st_tmpl: dict[str, Any] = {}
     poller._inject_value_into_state(prop_tmpl, st_tmpl, 5)
-    assert st_tmpl["sleep_mode"] == "Sleep_5"
+    assert st_tmpl == {"sleep_mode": "Sleep_5"}
 
     # Connection template using device_state context (kills drop device_state arg mutant)
     prop_tmpl.connection_template = Template(
@@ -305,24 +321,24 @@ def test_inject_value_into_state_all_paths() -> None:
     )
     st_dev_ctx: dict[str, Any] = {"prefix": "DynamicSleep"}
     poller._inject_value_into_state(prop_tmpl, st_dev_ctx, 3)
-    assert st_dev_ctx["sleep_mode"] == "DynamicSleep_3"
+    assert st_dev_ctx == {"prefix": "DynamicSleep", "sleep_mode": "DynamicSleep_3"}
 
     prop_tmpl.connection_template = Template(
         '{"options": ["Direct_{{ value }}"]}', hass=MagicMock(data={})
     )
     st_direct: dict[str, Any] = {}
     poller._inject_value_into_state(prop_tmpl, st_direct, 3)
-    assert st_direct["sleep_mode"] == "Direct_3"
+    assert st_direct == {"sleep_mode": "Direct_3"}
 
     prop_tmpl.connection_template = '{"options": "StringVal"}'
     st_str: dict[str, Any] = {}
     poller._inject_value_into_state(prop_tmpl, st_str, 3)
-    assert st_str["sleep_mode"] == 3
+    assert st_str == {"sleep_mode": 3}
 
     prop_tmpl.connection_template = '{"options": [999]}'
     st_int: dict[str, Any] = {}
     poller._inject_value_into_state(prop_tmpl, st_int, 3)
-    assert st_int["sleep_mode"] == 3
+    assert st_int == {"sleep_mode": 3}
 
     prop_tmpl.connection_template = "dummy"
     with patch(
@@ -331,7 +347,7 @@ def test_inject_value_into_state_all_paths() -> None:
     ):
         st_bytes: dict[str, Any] = {}
         poller._inject_value_into_state(prop_tmpl, st_bytes, 7)
-        assert st_bytes["sleep_mode"] == 7
+        assert st_bytes == {"sleep_mode": 7}
 
     with patch(
         "custom_components.climate_ip.controller_yaml_polling.render_template",
@@ -339,12 +355,12 @@ def test_inject_value_into_state_all_paths() -> None:
     ):
         st_dict_rend: dict[str, Any] = {}
         poller._inject_value_into_state(prop_tmpl, st_dict_rend, 7)
-        assert st_dict_rend["sleep_mode"] == "Dict_Option"
+        assert st_dict_rend == {"sleep_mode": "Dict_Option"}
 
     prop_tmpl.connection_template = "not valid json"
     st_bad_json: dict[str, Any] = {}
     poller._inject_value_into_state(prop_tmpl, st_bad_json, 8)
-    assert st_bad_json["sleep_mode"] == 8
+    assert st_bad_json == {"sleep_mode": 8}
 
     poller._get_state_node_from_prop = MagicMock(return_value="")
     st_falsy: dict[str, Any] = {"x": 1}
@@ -402,6 +418,28 @@ def test_inject_value_into_state_all_paths() -> None:
     set_state = {"temp": 20}
     poller._inject_value_into_state(prop_set_ok, set_state, 20)
     prop_set_ok.set_device_state_for_values.assert_called_once_with(set_state)
+
+
+def test_inject_value_into_state_targets_unit_node() -> None:
+    """Optimistic values and cascades land on the controller's unit, not on Devices[0]."""
+    poller = YamlStatePoller(DummyController(device_id="032001001"))
+    poller._get_state_node_from_prop = MagicMock(return_value="Operation.power")
+    prop = MagicMock(spec=["convert_hass_to_dev", "apply_optimistic_cascades"])
+    prop.convert_hass_to_dev.return_value = "Off"
+    state: dict[str, Any] = {
+        "Devices": [
+            {"id": "0", "Operation": {"power": "On"}},
+            {"id": "032001000", "Operation": {"power": "On"}},
+            {"id": "032001001", "Operation": {"power": "On"}},
+        ]
+    }
+
+    poller._inject_value_into_state(prop, state, "off")
+
+    assert state["Devices"][2]["Operation"]["power"] == "Off"
+    assert state["Devices"][1]["Operation"]["power"] == "On"
+    assert state["Devices"][0]["Operation"]["power"] == "On"
+    prop.apply_optimistic_cascades.assert_any_call(state["Devices"][2], "off", "Off")
 
 
 def test_find_device_node_matrix() -> None:
@@ -523,7 +561,7 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
         )
     assert "expired" not in poller._pending_updates
     assert "simple_op" in poller._pending_updates
-    assert dev_state["simple_node"] == "fresh"
+    assert dev_state == {"simple_node": "fresh"}
 
     # 3. hass_attr != op_id mapping (kills 'if hass_attr == op_id')
     op_mapped = MagicMock(id="target_temperature_op")
@@ -642,6 +680,71 @@ def test_apply_anti_flicker_locks_comprehensive() -> None:
         )
     assert "op1" in poller._pending_updates
     assert "op2" not in poller._pending_updates
+
+
+def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -> None:
+    """Verify props_by_id keeps first-wins operation when a sensor shares the same id."""
+    ctrl = DummyController()
+    poller = YamlStatePoller(ctrl)
+
+    switch_op = MagicMock(id="auto_clean")
+    del switch_op.should_evict_all_locks
+    switch_op.convert_hass_to_dev.return_value = "On"
+    switch_op.calculate_value_from_state.return_value = "off"
+
+    homonymous_sensor = MagicMock(id="auto_clean")
+    del homonymous_sensor.should_evict_all_locks
+    del homonymous_sensor.convert_hass_to_dev
+    homonymous_sensor.calculate_value_from_state.return_value = "off"
+
+    poller._get_state_node_from_prop = MagicMock(return_value="AC_ADD_AUTOCLEAN")
+    poller._get_hass_attr_for_op_id = MagicMock(return_value="auto_clean")
+
+    dev_state: dict[str, Any] = {"AC_ADD_AUTOCLEAN": "Off"}
+    with patch("time.monotonic", return_value=101.0):
+        poller._pending_updates = {"auto_clean": ("on", 100.0)}
+        poller._apply_anti_flicker_locks(
+            [switch_op, homonymous_sensor],
+            dev_state,
+            {"AC_ADD_AUTOCLEAN": "Off"},
+            is_prediction=False,
+            changed_keys=None,
+        )
+
+    assert switch_op.value == "on"
+    assert dev_state == {"AC_ADD_AUTOCLEAN": "On"}
+    switch_op.convert_hass_to_dev.assert_called_once_with("on")
+
+    # Aliased op_id != hass_attr ("hvac" -> "hvac_mode") must also preserve first-wins
+    alias_poller = YamlStatePoller(DummyController())
+    hvac_op = MagicMock(id="hvac", value="heat", connection_template=None)
+    del hvac_op.should_evict_all_locks
+    hvac_op.convert_hass_to_dev.return_value = "Cool"
+    hvac_op.calculate_value_from_state.return_value = "heat"
+
+    homonymous_hvac_sensor = MagicMock(
+        id="hvac", value="heat", connection_template=None
+    )
+    del homonymous_hvac_sensor.should_evict_all_locks
+    del homonymous_hvac_sensor.convert_hass_to_dev
+    homonymous_hvac_sensor.calculate_value_from_state.return_value = "heat"
+
+    alias_poller._get_state_node_from_prop = MagicMock(return_value="AC_FUN_OPMODE")
+
+    dev_state_alias: dict[str, Any] = {"AC_FUN_OPMODE": "Heat"}
+    with patch("time.monotonic", return_value=101.0):
+        alias_poller._pending_updates = {"hvac_mode": ("cool", 100.0)}
+        alias_poller._apply_anti_flicker_locks(
+            [hvac_op, homonymous_hvac_sensor],
+            dev_state_alias,
+            {"AC_FUN_OPMODE": "Heat"},
+            is_prediction=False,
+            changed_keys=None,
+        )
+
+    assert hvac_op.value == "cool"
+    assert dev_state_alias == {"AC_FUN_OPMODE": "Cool"}
+    hvac_op.convert_hass_to_dev.assert_called_once_with("cool")
 
 
 def test_predict_dependency_cascades() -> None:
@@ -1092,12 +1195,19 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
             "custom_components.climate_ip.controller_yaml_polling.cast",
             side_effect=spy_cast,
         ),
+        patch(
+            "custom_components.climate_ip.controller_yaml_polling._LOGGER.debug"
+        ) as mock_dbg_zero,
     ):
         res_ok = await poller.async_update_state()
         assert res_ok == raw_nested
         mock_del_zero.assert_not_called()
         ctrl.loader.state_getter.async_update_state.assert_called_with(None, False)
         poller.async_update_properties_from_state.assert_awaited_once_with(raw_nested)
+        assert not any(
+            c.args and "Connection recovered" in str(c.args[0])
+            for c in mock_dbg_zero.call_args_list
+        )
 
     assert poller._pure_network_state is not None
     raw_nested["Devices"][0]["sub"]["temp"] = 99
@@ -1150,11 +1260,27 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         ctrl.loader.state_getter.async_update_state.side_effect = None
         ctrl.loader.state_getter.async_update_state.return_value = {"power": "on"}
         ctrl.loader.state_getter.value = {"power": "on"}
-        with patch(
-            "custom_components.climate_ip.controller_yaml_polling.async_delete_issue"
-        ) as mock_del_early:
+        with (
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling.async_delete_issue"
+            ) as mock_del_early,
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling._LOGGER.info"
+            ) as mock_info_early,
+            patch(
+                "custom_components.climate_ip.controller_yaml_polling._LOGGER.debug"
+            ) as mock_dbg_early,
+        ):
             await poller.async_update_state()
         mock_del_early.assert_not_called()
+        assert any(
+            c.args and "Connection recovered after" in str(c.args[0])
+            for c in mock_info_early.call_args_list
+        )
+        assert not any(
+            c.args and "Connection recovered after" in str(c.args[0])
+            for c in mock_dbg_early.call_args_list
+        )
         assert poller._consecutive_connection_errors == 0
         assert poller._offline_since is None
 
@@ -1264,7 +1390,7 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         ctrl.host = None
         ctrl.ip_address = "10.0.0.10"
         ctrl.config = {"name": "Config Room"}
-        poller._try_create_repair_issue()
+        assert poller._try_create_repair_issue() is True
         mock_issue.assert_called_with(
             ctrl.hass,
             DOMAIN,
@@ -1284,7 +1410,7 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         ctrl.host = "host_only"
         ctrl.ip_address = None
         ctrl.config = {}
-        poller._try_create_repair_issue()
+        assert poller._try_create_repair_issue() is True
         mock_issue.assert_called_with(
             ctrl.hass,
             DOMAIN,
@@ -1302,7 +1428,7 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
 
         mock_issue.reset_mock()
         ctrl.host = None
-        poller._try_create_repair_issue()
+        assert poller._try_create_repair_issue() is True
         mock_issue.assert_called_with(
             ctrl.hass,
             DOMAIN,
@@ -1319,7 +1445,7 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         )
 
     ctrl.hass = None
-    poller._try_create_repair_issue()
+    assert poller._try_create_repair_issue() is False
     poller._try_delete_repair_issue()
 
     ctrl.hass = MagicMock()
@@ -1327,7 +1453,7 @@ async def test_async_update_state_network_failures_and_repairs() -> None:
         "custom_components.climate_ip.controller_yaml_polling.async_create_issue",
         side_effect=Exception("Issue err"),
     ):
-        poller._try_create_repair_issue()
+        assert poller._try_create_repair_issue() is False
     with patch(
         "custom_components.climate_ip.controller_yaml_polling.async_delete_issue",
         side_effect=Exception("Delete err"),
@@ -1528,76 +1654,3 @@ async def test_async_shutdown() -> None:
         await poller.async_shutdown()
     assert ctrl.loader.connection is None
     conn_cancel.close.assert_not_called()
-
-
-def test_apply_anti_flicker_locks_preserves_operation_over_homonymous_sensor() -> None:
-    """Verify props_by_id keeps first-wins operation when a sensor shares the same id."""
-    ctrl = DummyController()
-    poller = YamlStatePoller(ctrl)
-
-    switch_op = MagicMock(id="auto_clean")
-    del switch_op.should_evict_all_locks
-    switch_op.convert_hass_to_dev.return_value = "On"
-    switch_op.calculate_value_from_state.return_value = "off"
-
-    homonymous_sensor = MagicMock(id="auto_clean")
-    del homonymous_sensor.should_evict_all_locks
-    del homonymous_sensor.convert_hass_to_dev
-    homonymous_sensor.calculate_value_from_state.return_value = "off"
-
-    poller._get_state_node_from_prop = MagicMock(return_value="AC_ADD_AUTOCLEAN")
-    poller._get_hass_attr_for_op_id = MagicMock(return_value="auto_clean")
-
-    dev_state: dict[str, Any] = {"AC_ADD_AUTOCLEAN": "Off"}
-    with patch("time.monotonic", return_value=101.0):
-        poller._pending_updates = {"auto_clean": ("on", 100.0)}
-        poller._apply_anti_flicker_locks(
-            [switch_op, homonymous_sensor],
-            dev_state,
-            {"AC_ADD_AUTOCLEAN": "Off"},
-            is_prediction=False,
-            changed_keys=None,
-        )
-
-    assert switch_op.value == "on"
-    assert dev_state["AC_ADD_AUTOCLEAN"] == "On"
-    switch_op.convert_hass_to_dev.assert_called_once_with("on")
-
-
-def test_pure_network_state_selects_unit_by_id() -> None:
-    """Multi-unit gateways (MIM-H03) list the Wi-Fi kit as Devices[0]: pick the unit by id."""
-    poller = YamlStatePoller(DummyController(device_id="032001001"))
-    unit = {"id": "032001001", "power": "off"}
-    poller._pure_network_state = {
-        "Devices": [
-            {"id": "0", "power": "on"},
-            {"id": "032001000", "power": "on"},
-            unit,
-        ]
-    }
-    assert poller.pure_network_state == unit
-
-    poller.controller.device_id = "99"
-    assert poller.pure_network_state == {"id": "0", "power": "on"}
-
-
-def test_inject_value_into_state_targets_unit_node() -> None:
-    """Optimistic values and cascades land on the controller's unit, not on Devices[0]."""
-    poller = YamlStatePoller(DummyController(device_id="032001001"))
-    poller._get_state_node_from_prop = MagicMock(return_value="Operation.power")
-    prop = MagicMock(spec=["convert_hass_to_dev", "apply_optimistic_cascades"])
-    prop.convert_hass_to_dev.return_value = "Off"
-    state: dict[str, Any] = {
-        "Devices": [
-            {"id": "0", "Operation": {"power": "On"}},
-            {"id": "032001000", "Operation": {"power": "On"}},
-            {"id": "032001001", "Operation": {"power": "On"}},
-        ]
-    }
-
-    poller._inject_value_into_state(prop, state, "off")
-
-    assert state["Devices"][2]["Operation"]["power"] == "Off"
-    assert state["Devices"][1]["Operation"]["power"] == "On"
-    assert state["Devices"][0]["Operation"]["power"] == "On"
-    prop.apply_optimistic_cascades.assert_any_call(state["Devices"][2], "off", "Off")

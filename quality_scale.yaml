@@ -46,12 +46,15 @@ rules:
   devices: done
   diagnostics: done
   discovery:
-    status: exempt
+    status: done
     comment: >
-      Samsung AC devices do not support mDNS/Zeroconf or DHCP discovery.
+      Implements DHCP auto-discovery via Samsung Wi-Fi OUI matchers in manifest.json
+      and async_step_dhcp with TCP port probing in config_flow_dhcp.py.
   discovery-update-info:
-    status: exempt
-    comment: Integration does not implement discovery flows.
+    status: done
+    comment: >
+      async_step_dhcp in config_flow_dhcp.py calls _abort_if_unique_id_configured
+      with updates={CONF_IP_ADDRESS: ip_address} to keep existing entries updated.
   docs-data-update: done
   docs-examples: done
   docs-known-limitations: done

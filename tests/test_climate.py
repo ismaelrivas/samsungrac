@@ -571,6 +571,12 @@ def test_climate_temperature_boundaries() -> None:
     assert entity.min_temp == 17.5
     assert entity.max_temp == 31.0
 
+    # Dynamic boundary updates are reflected immediately without re-instantiating entity
+    mock_min_prop.value = "15.56"
+    mock_max_prop.value = "30.0"
+    assert entity.min_temp == 15.56
+    assert entity.max_temp == 30.0
+
     # Fallback to defaults when get_property_object returns None
     mock_coord.controller.get_property_object.side_effect = None
     mock_coord.controller.get_property_object.return_value = None
