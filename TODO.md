@@ -19,7 +19,7 @@
   - Added deterministic `syrupy` platform snapshot tests (`tests/test_snapshots.py` + `tests/snapshots/test_snapshots.ambr`) covering `climate`, `sensor`, `switch`, and `binary_sensor` for both Samsung 2878 (15 sensors, 7 switches) and IntesisBox.
 
 - [ ] **Remove `requests` (`urllib3`) dependency and synchronous HTTP engines**:
-  - Remove `requests==2.34.2` from `manifest.json`.
+  - `requests==2.34.2` was already removed from `manifest.json` (for `hassfest` compliance); synchronous `requests` engines still need to be removed.
   - Migrate SmartThings profiles (`samsung_smartthings_hvac.yaml` and `samsung_smartthings_dhw.yaml`) from `type: request_tls_auto` to the async `aiohttp` engine using `async_get_clientsession(hass)`.
   - Update the default `type: request` in `samsungrac.yaml` and `mim-h03_heatpump.yaml` to `samsung_8888_aiohttp`.
   - Remove `connection_request.py`, `connection_request_tls_auto.py`, `CONN_METHOD_REQUESTS` (`const.py`), its option in `options_flow.py` and translations (`strings.json` / `translations/*.json`), the deprecated fallback in `controller_yaml_config.py`, `tolerant_header_parsing()` in `helpers.py`, and the legacy synchronous layer (`execute` / `_execute_embedded_sync` / `time.sleep`) in `connection.py`.

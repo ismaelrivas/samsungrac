@@ -19,8 +19,7 @@
   "issue_tracker": "https://github.com/ismaelrivas/samsungrac/issues",
   "quality_scale": "gold",
   "requirements": [
-    "requests==2.34.2",
-    "icmplib==3.0.4"
+    "icmplib>=3.0.4"
   ],
   "version": "10.1.0b1"
 }
